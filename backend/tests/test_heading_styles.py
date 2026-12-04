@@ -4,12 +4,22 @@ import xml.etree.ElementTree as ET
 from app.formatter.heading_styles import (
     W_NS,
     expected_heading_style,
-    promote_manual_numbered_headings,
+    apply_heading_style,
     qn,
 )
 
 
-def make_paragraph(text, style=None, in_table=False, direct_formatting=False):
+from app.formatter.heading_detection import SourceStyles, extract_source_toc, plan_headings
+
+
+def apply_detected_headings(body):
+    plan = plan_headings(body, extract_source_toc(body), SourceStyles())
+    for paragraph, level in plan.levels.items():
+        apply_heading_style(paragraph, level)
+    return len(plan.levels)
+
+
+def make_paragraph(text, style=None, direct_formatting=False):
     p = ET.Element(qn("p"))
     ppr = ET.SubElement(p, qn("pPr"))
     if style:
@@ -76,7 +86,7 @@ class HeadingStyleTests(unittest.TestCase):
         )
         body.append(paragraph)
 
-        changed = promote_manual_numbered_headings(body)
+        changed = apply_detected_headings(body)
 
         self.assertEqual(changed, 1)
         self.assertEqual(style_of(paragraph), "Heading1")
@@ -88,7 +98,7 @@ class HeadingStyleTests(unittest.TestCase):
         self.assertIsNone(rpr.find(qn("sz")))
         self.assertIsNone(rpr.find(qn("color")))
 
-    def test_heading2_topic_is_promoted_to_heading1(self):
+    def test_unnumbered_heading2_keeps_its_explicit_level(self):
         body = ET.Element(qn("body"))
         paragraph = make_paragraph(
             "The Importance of Effective Teaching and Learning",
@@ -97,10 +107,10 @@ class HeadingStyleTests(unittest.TestCase):
         )
         body.append(paragraph)
 
-        changed = promote_manual_numbered_headings(body)
+        changed = apply_detected_headings(body)
 
         self.assertEqual(changed, 1)
-        self.assertEqual(style_of(paragraph), "Heading1")
+        self.assertEqual(style_of(paragraph), "Heading2")
         ppr = paragraph.find(qn("pPr"))
         self.assertIsNone(ppr.find(qn("spacing")))
         self.assertIsNone(ppr.find(qn("jc")))
@@ -117,7 +127,7 @@ class HeadingStyleTests(unittest.TestCase):
         )
         body.append(paragraph)
 
-        promote_manual_numbered_headings(body)
+        apply_detected_headings(body)
 
         self.assertEqual(style_of(paragraph), "Heading1")
 
@@ -128,12 +138,12 @@ class HeadingStyleTests(unittest.TestCase):
                 paragraph = make_paragraph(text, style="Heading2")
                 body.append(paragraph)
 
-                changed = promote_manual_numbered_headings(body)
+                changed = apply_detected_headings(body)
 
                 self.assertEqual(changed, 0)
                 self.assertEqual(style_of(paragraph), "Heading2")
 
-    def test_paragraphs_inside_tables_are_processed(self):
+    def test_paragraphs_inside_tables_are_not_promoted(self):
         body = ET.Element(qn("body"))
         table = ET.SubElement(body, qn("tbl"))
         row = ET.SubElement(table, qn("tr"))
@@ -141,9 +151,9 @@ class HeadingStyleTests(unittest.TestCase):
         paragraph = make_paragraph("12.1.1 Table heading", style="Normal")
         cell.append(paragraph)
 
-        promote_manual_numbered_headings(body)
+        apply_detected_headings(body)
 
-        self.assertEqual(style_of(paragraph), "Heading2")
+        self.assertEqual(style_of(paragraph), "Normal")
 
     def test_textbox_cover_paragraphs_are_untouched(self):
         body = ET.Element(qn("body"))
@@ -151,7 +161,7 @@ class HeadingStyleTests(unittest.TestCase):
         paragraph = make_paragraph("Unit 12 Chapter 1", style="Normal")
         textbox.append(paragraph)
 
-        changed = promote_manual_numbered_headings(body)
+        changed = apply_detected_headings(body)
 
         self.assertEqual(changed, 0)
         self.assertEqual(style_of(paragraph), "Normal")
@@ -161,7 +171,7 @@ class HeadingStyleTests(unittest.TestCase):
         paragraph = make_paragraph("12.1 TOC entry", style="TOC2")
         body.append(paragraph)
 
-        changed = promote_manual_numbered_headings(body)
+        changed = apply_detected_headings(body)
 
         self.assertEqual(changed, 0)
         self.assertEqual(style_of(paragraph), "TOC2")

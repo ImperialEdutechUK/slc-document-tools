@@ -53,3 +53,18 @@ class ConfirmCourseImagePreviewRequest(BaseModel):
 class ReplaceCourseImagePreviewRequest(BaseModel):
     image_id: int = Field(ge=0)
     search: str = Field(min_length=3, max_length=110)
+
+
+from typing import Literal
+
+
+class FormatterQualityRequest(BaseModel):
+    mode: Literal['structural', 'full', 'agent'] = 'full'
+    vision: bool = False
+
+
+class BatchChapterEditRequest(BaseModel):
+    chapter: str = Field(min_length=1, max_length=500)
+    action: Literal['replace_text','update_toc','heading1','heading2','heading3','normal','bullets','numbering','page_break_before','remove_page_break_before','keep_together','allow_split','blank_line_before','blank_line_after']
+    paragraph_indices: list[int] = Field(default_factory=list, max_length=2000)
+    text: str | None = Field(default=None, max_length=100000)

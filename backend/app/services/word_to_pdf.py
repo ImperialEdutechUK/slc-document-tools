@@ -107,7 +107,7 @@ def _require_exact_garamond() -> str:
     return resolved
 
 
-def convert_word_files(file_items: list[tuple[str, bytes]]) -> tuple[str, bytes, str, dict]:
+def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: bool = False) -> tuple[str, bytes, str, dict]:
     documents = expand_word_inputs(file_items)
     libreoffice = shutil.which("libreoffice") or shutil.which("soffice")
     if not libreoffice:
@@ -183,9 +183,10 @@ def convert_word_files(file_items: list[tuple[str, bytes]]) -> tuple[str, bytes,
             if not generated.exists():
                 raise WordToPdfError(f"LibreOffice did not produce a PDF for {name}.")
 
-            pdf_payload, removed_blank_second = remove_blank_second_page(
-                generated.read_bytes()
-            )
+            pdf_payload = generated.read_bytes()
+            removed_blank_second = False
+            if not preserve_pages:
+                pdf_payload, removed_blank_second = remove_blank_second_page(pdf_payload)
             if removed_blank_second:
                 second_blank_pages_removed += 1
 

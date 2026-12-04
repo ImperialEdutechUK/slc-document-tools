@@ -66,12 +66,6 @@ def should_skip_document(filename: str) -> bool:
     return any(pattern.search(candidate) for pattern in _SKIP_PATTERNS)
 
 
-def _friendly_title(filename: str) -> str:
-    stem = Path(filename).stem
-    title = re.sub(r"[_-]+", " ", stem)
-    return " ".join(title.split()) or "Course document"
-
-
 def _unique_name(name: str, used: set[str]) -> str:
     candidate = name
     stem, suffix = Path(name).stem, Path(name).suffix
@@ -116,12 +110,14 @@ def format_zip_batch(
     zip_filename: str,
     awarding_body: str = "",
     course_name: str = "",
+    unit_name: str = "",
     auto_download_links: bool = True,
     cover_bytes: bytes | None = None,
     cover_ext: str = "jpg",
 ) -> BatchResult:
     """Format every eligible DOCX in a ZIP and return one structured ZIP."""
     documents = extract_batch_documents(zip_bytes)
+    unit_name = unit_name.strip()
     aggregate = _Aggregate(detected=len(documents))
 
     formatted_items: list[tuple[str, bytes]] = []
@@ -129,7 +125,9 @@ def format_zip_batch(
     used_formatted: set[str] = set()
     used_skipped: set[str] = set()
 
-    for document in documents:
+    source_indices: dict[str, int] = {}
+    image_reports: dict[str, dict] = {}
+    for source_index, document in enumerate(documents):
         if should_skip_document(document.filename):
             aggregate.skipped += 1
             aggregate.skipped_files.append(document.filename)
@@ -148,8 +146,9 @@ def format_zip_batch(
                 cover_ext,
                 awarding_body,
                 course_name,
-                _friendly_title(document.filename),
+                unit_name,
                 linked_result.items,
+                use_source_chapter=False,
                 linked_image_urls={
                     entry.number: entry.url
                     for entry in linked_result.entries
@@ -177,6 +176,14 @@ def format_zip_batch(
             )
             aggregate.formatted_files.append(formatted_name)
             formatted_items.append((formatted_name, result_bytes))
+            source_indices[formatted_name] = source_index
+            if placement_report is not None:
+                image_reports[formatted_name] = {
+                    "missing": list(placement_report.missing_numbers),
+                    "unused": list(placement_report.unused_uploaded_images),
+                    "unplaced_downloads": [entry.number for entry in linked_result.entries if entry.status == "downloaded" and entry.number not in placed_numbers],
+                    "duplicates": image_catalog.duplicate_image_numbers if image_catalog is not None else [],
+                }
         except Exception as exc:  # keep the rest of the batch moving
             aggregate.failed += 1
             aggregate.failures.append(BatchFailure(document.filename, str(exc)))
@@ -204,6 +211,8 @@ def format_zip_batch(
     )[:160]
     output_filename = f"{safe_stem}_SLC_formatted.zip"
     details = {
+        "qa_source_indices": source_indices,
+        "qa_image_reports": image_reports,
         "documents_detected": aggregate.detected,
         "formatted": aggregate.formatted,
         "skipped": aggregate.skipped,

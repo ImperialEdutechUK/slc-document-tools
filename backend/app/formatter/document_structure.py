@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 
+from .heading_detection import flow_paragraphs, paragraph_text
+
 WNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XMLNS = "http://www.w3.org/XML/1998/namespace"
 
@@ -352,8 +354,7 @@ def collect_toc_entries_and_bookmark_headings(
     ``(bookmark_name, level, text, page_number)`` tuple per heading, in
     document order.
 
-    Must run after ``force_headings_to_new_pages`` (and after
-    ``promote_manual_numbered_headings``), since it reads each heading's
+    Run after heading detection and pagination because the TOC uses each heading's
     already-decided ``pageBreakBefore`` state directly rather than
     re-deriving it: a heading that carries the flag starts a new numbered
     page; a heading without it (either the very first heading, or one
@@ -370,32 +371,18 @@ def collect_toc_entries_and_bookmark_headings(
     evaluate the field — but it means the numbers can drift low for very
     long sections.
     """
-    parent_map = {
-        child: parent
-        for parent in body.iter()
-        for child in list(parent)
-    }
-
     entries: list[tuple[str, int, str, int]] = []
     current_page = start_page
+    used_ids = {node.get(wt("id")) for node in body.iter(wt("bookmarkStart"))}
+    used_names = {node.get(wt("name")) for node in body.iter(wt("bookmarkStart"))}
     bookmark_id = 1000
 
-    for paragraph in body.iter(wt("p")):
+    for paragraph in flow_paragraphs(body):
         style = _paragraph_style(paragraph)
         if not _is_heading_style(style):
             continue
 
-        ancestor = parent_map.get(paragraph)
-        inside_text_box = False
-        while ancestor is not None and ancestor is not body:
-            if ancestor.tag == wt("txbxContent"):
-                inside_text_box = True
-                break
-            ancestor = parent_map.get(ancestor)
-        if inside_text_box:
-            continue
-
-        text = _paragraph_text(paragraph)
+        text = " ".join(paragraph_text(paragraph).split())
         if not text:
             continue
 
@@ -408,8 +395,11 @@ def collect_toc_entries_and_bookmark_headings(
                 current_page += 1
 
         level = {"Heading1": 1, "Heading2": 2, "Heading3": 3}.get(style, 1)
-        bookmark_id += 1
-        bookmark_name = f"_Toc{bookmark_id:08d}"
+        while True:
+            bookmark_id += 1
+            bookmark_name = f"_Toc{bookmark_id:08d}"
+            if str(bookmark_id) not in used_ids and bookmark_name not in used_names:
+                break
 
         bookmark_start = ET.Element(wt("bookmarkStart"))
         bookmark_start.set(wt("id"), str(bookmark_id))

@@ -68,6 +68,7 @@ class BatchFormatterTests(unittest.TestCase):
             zip_filename="Course.zip",
             awarding_body="ATHE",
             course_name="Example Course",
+            unit_name="  User-entered unit  ",
             auto_download_links=True,
         )
 
@@ -90,8 +91,9 @@ class BatchFormatterTests(unittest.TestCase):
             self.assertTrue(all(name.startswith(("formatted/", "skipped/")) for name in names))
 
         self.assertEqual(2, process_mock.call_count)
-        first_call = process_mock.call_args_list[0].args
-        self.assertEqual("Unit 01", first_call[5])
+        for call in process_mock.call_args_list:
+            self.assertEqual("User-entered unit", call.args[5])
+            self.assertFalse(call.kwargs["use_source_chapter"])
 
     @patch("app.services.batch_formatter.process")
     @patch("app.services.batch_formatter.download_linked_images")

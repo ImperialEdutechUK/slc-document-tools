@@ -12,7 +12,10 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 from docx import Document
 
-from .heading_styles import promote_manual_numbered_headings
+from .details_page import clear_leading_page_break, detect_details_page
+from .heading_detection import SourceStyles, extract_source_toc, plan_headings
+from .heading_styles import apply_heading_style
+from .source_numbering import transplant_source_numbering
 from .document_structure import (
     apply_clean_pagination,
     collapse_excess_blank_paragraphs,
@@ -316,83 +319,6 @@ def make_cover_break_paragraph():
         pgMar.set(wt(a), v)
 
     return p
-
-def paragraph_has_toc_field(para):
-    for fs in para.findall(".//" + wt("fldSimple")):
-        instr = fs.get(wt("instr"), "") or fs.get("instr", "")
-        if "TOC" in instr.upper():
-            return True
-
-    for instr in para.findall(".//" + wt("instrText")):
-        if "TOC" in (instr.text or "").upper():
-            return True
-
-    return False
-
-def _sdt_is_toc_block(sdt):
-    """Return True if a <w:sdt> content control is a Word "Automatic Table of
-    Contents" (the gallery-inserted TOC a course author adds via the Word
-    References ribbon). That gallery TOC is tagged with a docPartGallery of
-    "Table of Contents" on its <w:sdtPr>, and/or contains a TOCHeading-styled
-    paragraph or a TOC field anywhere inside its <w:sdtContent>.
-    """
-    sdtPr = sdt.find(wt("sdtPr"))
-    if sdtPr is not None:
-        docPartObj = sdtPr.find(wt("docPartObj"))
-        if docPartObj is not None:
-            gallery = docPartObj.find(wt("docPartGallery"))
-            if gallery is not None and gallery.get(wt("val"), "") == "Table of Contents":
-                return True
-
-    for para in sdt.iter(wt("p")):
-        txt = para_text(para)
-        pPr = para.find(wt("pPr"))
-        pStyle = pPr.find(wt("pStyle")) if pPr is not None else None
-        style_val = pStyle.get(wt("val"), "") if pStyle is not None else ""
-        if txt.lower() == "table of contents":
-            return True
-        if style_val.startswith("TOC") or paragraph_has_toc_field(para):
-            return True
-
-    return False
-
-
-def remove_toc_from_document(out_body):
-    removed = 0
-    in_toc_block = False
-
-    for elem in list(out_body):
-        if elem.tag == wt("sdt"):
-            if _sdt_is_toc_block(elem):
-                out_body.remove(elem)
-                removed += 1
-            continue
-
-        if elem.tag != wt("p"):
-            continue
-
-        para = elem
-        txt = para_text(para)
-        pPr = para.find(wt("pPr"))
-        pStyle = pPr.find(wt("pStyle")) if pPr is not None else None
-        style_val = pStyle.get(wt("val"), "") if pStyle is not None else ""
-
-        is_toc_heading = txt.lower() == "table of contents"
-        is_toc_para = style_val.startswith("TOC") or paragraph_has_toc_field(para)
-
-        if is_toc_heading:
-            in_toc_block = True
-
-        if is_toc_heading or is_toc_para or (in_toc_block and not txt):
-            out_body.remove(para)
-            removed += 1
-            continue
-
-        if in_toc_block:
-            if style_val.startswith("Heading") or txt:
-                in_toc_block = False
-
-    return removed
 
 def add_bullets_to_references(out_body):
     """Convert common reference/resource sections to bullet lists.
@@ -833,178 +759,6 @@ def iter_section_props_in_order(out_body):
         elif child.tag == wt("sectPr"):
             yield child
 
-def _paragraph_has_manual_page_break(para):
-    """Return True if this <w:p> contains a manual page break run
-    (<w:br w:type="page"/>), which is how Word marks the end of one page
-    and the start of the next when there is no section break.
-    """
-    for br in para.findall(".//" + wt("br")):
-        if br.get(wt("type"), "") == "page":
-            return True
-    return False
-
-
-def _paragraph_is_toc_heading(para):
-    pPr = para.find(wt("pPr"))
-    pStyle = pPr.find(wt("pStyle")) if pPr is not None else None
-    style_val = pStyle.get(wt("val"), "") if pStyle is not None else ""
-    txt = para_text(para)
-    return style_val == "TOCHeading" or txt.strip().lower() == "table of contents"
-
-
-def _source_content_start(elements):
-    """Find genuine unit material before a cover/TOC boundary.
-
-    Some uploaded units use an explicit page break after their *content*, or
-    place their TOC after introductory teaching text. Deleting everything
-    before the boundary silently removes linked-image anchors. Only title-only
-    or artwork-only front matter can be safely discarded.
-    """
-    for item_index, element in enumerate(elements):
-        # A downloaded image link is always part of the material to retain.
-        # Bookmarks also cover image links inside tables and grouped runs.
-        if any(
-            (node.get(wt("name")) or "").startswith("SLCImageSource")
-            for node in element.iter(wt("bookmarkStart"))
-        ):
-            return item_index
-        if element.tag != wt("p"):
-            continue
-        text = para_text(element)
-        if not text:
-            continue
-        ppr = element.find(wt("pPr"))
-        ps = ppr.find(wt("pStyle")) if ppr is not None else None
-        style = (ps.get(wt("val"), "") if ps is not None else "").lower()
-        # Strong indications of content: academic headings, numbered
-        # subsections, teaching paragraphs or actual IMAGE markers.
-        if (style.startswith("heading") or style in {"style1", "heading1", "heading2", "heading3"}
-                or re.match(r"^(?:chapter|unit|lesson|module|section)\s*\d+\b", text, re.I)
-                or re.match(r"^\d+(?:\.\d+){1,3}\s+\S", text)
-                or (len(text.split()) >= 25 and re.search(r"[.!?]", text))
-                or re.search(r"\bimage\s*[-:#]?\s*\d+\b", text, re.I)):
-            return item_index
-    # Multiple linked photographs on a single page are also substantive
-    # content, not an ordinary course cover.
-    linked_paragraphs = [i for i, el in enumerate(elements)
-                         if el.tag == wt("p") and el.find(".//" + wt("hyperlink")) is not None]
-    if len(linked_paragraphs) >= 2:
-        return linked_paragraphs[0]
-    return None
-
-
-def strip_uploaded_front_matter(out_body):
-    """Remove the uploaded document's own cover/title block when it has no
-    explicit page or section break to mark where it ends.
-
-    Many source documents don't use a manual page break at all for their
-    title page — they just rely on Word's natural pagination across a run
-    of blank paragraphs (a title line, the unit code, some empty lines,
-    then real content). strip_uploaded_first_page() can't find a boundary
-    in that case and correctly does nothing.
-
-    However, these same documents typically do carry their own
-    Word-generated "Automatic Table of Contents" (or at least a
-    TOCHeading-styled paragraph) immediately after that title block and
-    before the real unit content. That TOC is a reliable, content-safe
-    boundary: everything before it is the author's own cover/title
-    material, which would otherwise survive untouched and end up as a
-    duplicate, near-blank page sitting behind the SLC-generated cover.
-
-    This removes every paragraph before the first such TOC marker (the TOC
-    block itself is left in place — remove_toc_from_document() removes it
-    later in the pipeline). If no TOC marker is found before real content
-    starts, nothing is removed: as with strip_uploaded_first_page(), an
-    unclear boundary is a reason to leave the content alone, not to guess.
-    """
-    to_remove = []
-    found_toc = False
-
-    for elem in list(out_body):
-        if elem.tag == wt("sdt"):
-            if _sdt_is_toc_block(elem):
-                found_toc = True
-                break
-            to_remove.append(elem)
-            continue
-
-        if elem.tag == wt("p"):
-            if _paragraph_is_toc_heading(elem):
-                found_toc = True
-                break
-            to_remove.append(elem)
-            continue
-
-        to_remove.append(elem)
-
-    if not found_toc:
-        return 0
-
-    content_start = _source_content_start(to_remove)
-    if content_start is not None:
-        # Keep the actual chapter and its link positions; remove only any
-        # leading title/cover elements before the first content paragraph.
-        to_remove = to_remove[:content_start]
-
-    for elem in to_remove:
-        out_body.remove(elem)
-
-    return len(to_remove)
-
-
-def strip_uploaded_first_page(out_body):
-    """Remove the user-uploaded document's own first page.
-
-    Course authors sometimes hand in a .docx that already starts with its
-    own cover/title page (a stock photo, a title block, etc). Left alone,
-    that page survives untouched in the final output and ends up sitting
-    as a stray extra page between the SLC-generated cover and the unit
-    content, because this formatter always prepends its own cover + TOC
-    rather than replacing what is already there.
-
-    This removes every paragraph up to and including the first manual
-    page break (<w:br w:type="page"/>) or the first section break
-    (<w:sectPr> on a paragraph), whichever comes first — that boundary is
-    how Word denotes "page 1 ends here" in the source file. If neither is
-    present in the document, nothing is removed: without an explicit
-    break there is no reliable, content-safe way to know where the
-    author's first page actually ends, and guessing risks deleting real
-    unit content.
-
-    Numbering is unaffected by this: page numbers still start at 1 on the
-    first page of the newly-inserted front matter, exactly as before,
-    because set_page_number_start(sPr, 1) is applied to the first content
-    section further down in process() regardless of what was trimmed here.
-    """
-    to_remove = []
-    found_break = False
-    for para in list(out_body):
-        if para.tag != wt("p"):
-            break
-
-        pPr = para.find(wt("pPr"))
-        has_section_break = pPr is not None and pPr.find(wt("sectPr")) is not None
-        has_manual_break = _paragraph_has_manual_page_break(para)
-
-        to_remove.append(para)
-
-        if has_manual_break or has_section_break:
-            found_break = True
-            break
-
-    if not found_break:
-        return 0
-
-    content_start = _source_content_start(to_remove)
-    if content_start is not None:
-        to_remove = to_remove[:content_start]
-
-    for para in to_remove:
-        out_body.remove(para)
-
-    return len(to_remove)
-
-
 def process(
     target_bytes,
     cover_img_bytes,
@@ -1016,6 +770,7 @@ def process(
     *,
     linked_image_urls=None,
     linked_image_anchor_texts=None,
+    use_source_chapter=True,
 ):
     template_bytes = get_template_bytes()
     image_catalog = prepare_image_catalog(numbered_image_items or [])
@@ -1031,6 +786,16 @@ def process(
         register_ns()
 
         log = []
+        source_styles_path = Path(out, "word", "styles.xml")
+        source_numbering_path = Path(out, "word", "numbering.xml")
+        source_numbering = (
+            ET.parse(source_numbering_path).getroot() if source_numbering_path.exists() else None
+        )
+
+        source_styles = SourceStyles(
+            ET.parse(source_styles_path).getroot() if source_styles_path.exists() else None,
+            source_numbering,
+        )
 
         for rp in STYLE_FILES:
             src = os.path.join(tmpl, rp)
@@ -1097,19 +862,24 @@ def process(
                 "insertion anchor(s) before cover and contents formatting"
             )
 
-        stripped_first_page = strip_uploaded_front_matter(out_body)
-        if stripped_first_page:
-            log.append(
-                f"✔ Removed the uploaded document's own cover/title block "
-                f"before its Table of Contents ({stripped_first_page} paragraph(s))"
-            )
-        else:
-            stripped_first_page = strip_uploaded_first_page(out_body)
-            if stripped_first_page:
-                log.append(
-                    f"✔ Removed the uploaded document's own first page "
-                    f"({stripped_first_page} paragraph(s)) before inserting the SLC cover"
+        source_toc = extract_source_toc(out_body)
+        details_page = detect_details_page(out_body, source_toc)
+        if details_page.status == "identified":
+            details_page.remove_from(out_body)
+            clear_leading_page_break(out_body, source_toc.nodes)
+            fields = details_page.fields
+            awarding_body = awarding_body or fields.get("awarding_body", "")
+            course_name = course_name or fields.get("qualification", "")
+            if use_source_chapter:
+                chapter = chapter or fields.get("chapter_title") or (
+                    f"Chapter {fields['chapter_number']}" if "chapter_number" in fields else ""
                 )
+            log.append(f"Removed source {details_page.kind.replace('_', ' ')} and its layout separators")
+        if details_page.reason:
+            log.append(f"Details page review: {details_page.reason}")
+
+        heading_plan = plan_headings(out_body, source_toc, source_styles)
+        transplant_source_numbering(source_numbering, source_numbering_path, out_body, source_styles)
 
         ANS = "http://schemas.openxmlformats.org/drawingml/2006/main"
         cover_img_rid = unique_relationship_id(rels_root, "rIdSLCCover")
@@ -1193,31 +963,19 @@ def process(
         rels_tree.write(rels_path, xml_declaration=True, encoding="UTF-8")
         ct_tree.write(ct_path, xml_declaration=True, encoding="UTF-8")
 
-        removed_toc = remove_toc_from_document(out_body)
+        removed_toc = source_toc.remove_from(out_body)
         if removed_toc:
             log.append(
                 f"✔ Removed {removed_toc} existing TOC paragraph(s) before regeneration"
             )
 
-        # Only discard a standalone cover-art paragraph at the very front.
-        # The previous recursive drawing check deleted entire tables containing
-        # newly inserted teaching photographs, even after image placement had
-        # reported success. In particular a table as the first body element
-        # could carry all five valid linked images and be silently removed.
-        while list(out_body):
-            first = list(out_body)[0]
-            if first.tag != wt("p") or para_text(first):
-                break
-            if first.find(".//" + wt("hyperlink")) is not None:
-                break
-            if any((bookmark.get(wt("name")) or "").startswith("SLCImageSource")
-                   for bookmark in first.iter(wt("bookmarkStart"))):
-                break
-            if first.find(".//" + wt("drawing")) is None:
-                break
-            out_body.remove(first)
-
-        headings_fixed = promote_manual_numbered_headings(out_body)
+        for paragraph, level in heading_plan.levels.items():
+            apply_heading_style(paragraph, level, preserve_numbering=True)
+        headings_fixed = len(heading_plan.levels)
+        if source_toc.entries:
+            log.append(
+                f"Original TOC matched {heading_plan.matched} of {len(source_toc.entries)} entries"
+            )
         if headings_fixed:
             log.append(
                 f"✔ Heading levels and formatting normalised for {headings_fixed} headings"
