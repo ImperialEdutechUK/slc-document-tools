@@ -6,7 +6,7 @@ import logging
 import mimetypes
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -21,7 +21,7 @@ from .aws_runtime import load_runtime_environment  # noqa: E402
 
 load_runtime_environment()
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
@@ -53,6 +53,9 @@ from .schemas import CleanSpacingRequest, FooterEditRequest, JobResponse, Simple
 from .services.libreoffice_fields import LibreOfficeFieldError, update_docx_fields
 from .services.linked_images import LinkedImageResult, download_linked_images
 from .services.batch_formatter import BatchFormatterError, format_zip_batch
+from .services.formatter_workflow import quality_workflow, chapter_members, chapter_bytes, replace_chapters
+from .services.formatter_quality import fingerprint
+from .schemas import FormatterQualityRequest, BatchChapterEditRequest
 from .services.storage import StorageError, StorageNotFoundError, storage
 from .services.word_to_pdf import WordToPdfError, convert_word_files
 from .services.course_images import CourseImagesError, build_course_image_package
@@ -60,10 +63,10 @@ from .services.course_image_review import (make_image_preview, continue_image_pr
 
 APP_NAME = "SLC Document Tools API"
 API_PREFIX = "/api/v1"
-BUILD_VERSION = "2026.11.05-v30-subject-locked-image-relevance"
+BUILD_VERSION = "2026.12.04-v31-formatter-quality"
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title=APP_NAME, version="0.6.0")
+app = FastAPI(title=APP_NAME, version="0.7.0")
 
 origins = [
     item.strip()
@@ -110,7 +113,7 @@ def _job_response(job: Job, include_report: bool = True) -> JobResponse:
             details = {}
 
     report = None
-    if include_report and job.report_key:
+    if include_report and job.report_key and not details.get("qa_stale"):
         try:
             report = storage.get_bytes(job.report_key).decode("utf-8", errors="replace")
         except StorageError:
@@ -123,7 +126,7 @@ def _job_response(job: Job, include_report: bool = True) -> JobResponse:
         original_filename=job.original_filename,
         output_filename=job.output_filename,
         download_url=f"{API_PREFIX}/jobs/{job.id}/download" if job.output_key and job.job_type != "course_images_preview" else None,
-        report_url=f"{API_PREFIX}/jobs/{job.id}/report" if job.report_key else None,
+        report_url=f"{API_PREFIX}/jobs/{job.id}/report" if job.report_key and not details.get("qa_stale") else None,
         report=report,
         details=details,
         error_message=job.error_message,
@@ -195,6 +198,66 @@ def _linked_report_text(link_result: LinkedImageResult) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _invalidate_quality(details: dict) -> None:
+    if "quality" in details or "qa_source_job_id" in details:
+        details.pop("quality", None)
+        details.pop("qa_pdf", None)
+        details["qa_stale"] = True
+
+
+def _run_and_store_quality(job_id, payload, filename, details, source, mode, vision):
+    payload, summary, report, pdf_name, pdf_payload = quality_workflow(
+        payload, filename, details, source, mode=mode, vision=vision)
+    details["quality"] = summary
+    details.pop("qa_stale", None)
+    details.pop("qa_pdf", None)
+    if pdf_payload and pdf_name:
+        key = f"jobs/{job_id}/qa-export.{ 'zip' if filename.lower().endswith('.zip') else 'pdf' }"
+        storage.put_bytes(key, pdf_payload, "application/zip" if filename.lower().endswith('.zip') else "application/pdf")
+        details["qa_pdf"] = {"filename": pdf_name, "url": f"{API_PREFIX}/formatter/jobs/{job_id}/quality-pdf", "sha256": fingerprint(payload)}
+    return payload, report
+
+
+def _formatter_job(db, job_id):
+    source_job = db.get(Job, job_id)
+    allowed = {"format", "format_batch", "format_quality", "format_batch_revision", "simple_edit", "text_edit", "footer_edit", "toc_update", "clean_spacing"}
+    if not source_job or source_job.status != "completed" or source_job.job_type not in allowed or not source_job.output_key or not source_job.output_filename:
+        raise HTTPException(status_code=404, detail="Formatter document not found.")
+    if Path(source_job.output_filename).suffix.lower() not in {".docx", ".zip"}:
+        raise HTTPException(status_code=400, detail="Not a formatter document or batch.")
+    return source_job, json.loads(source_job.meta_json or "{}")
+
+
+def _original_for_quality(job, details):
+    original_id = details.get("qa_source_job_id")
+    if not original_id:
+        return None
+    # The source pointer was set by the server; never accept a storage key from a client.
+    suffix = Path(job.output_filename).suffix.lower()
+    try:
+        return storage.get_bytes(f"jobs/{original_id}/qa-source{suffix}")
+    except StorageNotFoundError:
+        return None
+
+
+def _quality_revision(db, source_job, details, payload, mode, vision, *, batch_edit=False):
+    batch = source_job.output_filename.lower().endswith(".zip")
+    new_job = _new_job(db, "format_batch_revision" if batch else "format_quality", source_job.output_filename)
+    try:
+        original = _original_for_quality(source_job, details)
+        details["qa_revision"] = {"source_job_id": source_job.id, "batch_edit": batch_edit}
+        details["build"] = BUILD_VERSION
+        payload, report = _run_and_store_quality(new_job.id, payload, source_job.output_filename, details, original, mode, vision)
+        output_key = f"jobs/{new_job.id}/{source_job.output_filename}"
+        report_key = f"jobs/{new_job.id}/validation_report.txt"
+        storage.put_bytes(output_key, payload, "application/zip" if batch else "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        storage.put_bytes(report_key, report.encode("utf-8"), "text/plain; charset=utf-8")
+        return _job_response(_complete_job(db, new_job, output_filename=source_job.output_filename, output_key=output_key, report_key=report_key, details=details))
+    except Exception as exc:
+        _fail_job(db, new_job, exc)
+        raise
+
+
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "service": APP_NAME, "build": BUILD_VERSION}
@@ -209,6 +272,8 @@ async def format_document(
     auto_download_links: Annotated[bool, Form()] = True,
     cover_image: Annotated[UploadFile | None, File()] = None,
     images: Annotated[list[UploadFile] | None, File()] = None,
+    qa_mode: Annotated[Literal["structural", "full", "agent"], Form()] = "structural",
+    qa_vision: Annotated[bool, Form()] = False,
     db: Session = Depends(get_db),
 ) -> JobResponse:
     if Path(document.filename or "").suffix.lower() != ".docx":
@@ -268,13 +333,6 @@ async def format_document(
         output_filename = f"{stem}_SLC_formatted.docx"
         output_key = f"jobs/{job.id}/{output_filename}"
         report_key = f"jobs/{job.id}/{stem}_validation_report.txt"
-        storage.put_bytes(
-            output_key,
-            result_bytes,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        )
-        storage.put_bytes(report_key, validation_text.encode("utf-8"), "text/plain; charset=utf-8")
-
         details = {
             "build": BUILD_VERSION,
             "log": log,
@@ -288,7 +346,13 @@ async def format_document(
                 "unplaced_downloads": unplaced_downloads,
             },
             "linked_images": linked_result.to_dict(),
+            "qa_source_job_id": job.id,
+            "qa_course_name": course_name,
         }
+        storage.put_bytes(f"jobs/{job.id}/qa-source.docx", document_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        result_bytes, qa_report = await run_in_threadpool(_run_and_store_quality, job.id, result_bytes, output_filename, details, document_bytes, qa_mode, qa_vision)
+        storage.put_bytes(output_key, result_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        storage.put_bytes(report_key, (validation_text + "\n\n" + qa_report).encode("utf-8"), "text/plain; charset=utf-8")
         job = _complete_job(
             db,
             job,
@@ -312,8 +376,11 @@ async def format_document_batch(
     document: Annotated[UploadFile, File(...)],
     awarding_body: Annotated[str, Form()] = "",
     course_name: Annotated[str, Form()] = "",
+    chapter: Annotated[str, Form()] = "",
     auto_download_links: Annotated[bool, Form()] = True,
     cover_image: Annotated[UploadFile | None, File()] = None,
+    qa_mode: Annotated[Literal["structural", "full", "agent"], Form()] = "structural",
+    qa_vision: Annotated[bool, Form()] = False,
     db: Session = Depends(get_db),
 ) -> JobResponse:
     if Path(document.filename or "").suffix.lower() != ".zip":
@@ -329,26 +396,32 @@ async def format_document_batch(
             else "jpg"
         )
 
-        result = format_zip_batch(
+        result = await run_in_threadpool(
+            format_zip_batch,
             zip_bytes,
             zip_filename=document.filename or "Course.zip",
             awarding_body=awarding_body,
             course_name=course_name,
+            unit_name=chapter,
             auto_download_links=auto_download_links,
             cover_bytes=cover_bytes,
             cover_ext=cover_ext,
         )
 
-        result.details["build"] = BUILD_VERSION
+        result.details.update(build=BUILD_VERSION, qa_source_job_id=job.id, qa_course_name=course_name)
+        storage.put_bytes(f"jobs/{job.id}/qa-source.zip", zip_bytes, "application/zip")
+        payload, qa_report = await run_in_threadpool(_run_and_store_quality, job.id, result.payload, result.output_filename, result.details, zip_bytes, qa_mode, qa_vision)
         output_key = f"jobs/{job.id}/{result.output_filename}"
-        storage.put_bytes(output_key, result.payload, "application/zip")
+        report_key = f"jobs/{job.id}/validation_report.txt"
+        storage.put_bytes(output_key, payload, "application/zip")
+        storage.put_bytes(report_key, qa_report.encode("utf-8"), "text/plain; charset=utf-8")
 
         job = _complete_job(
             db,
             job,
             output_filename=result.output_filename,
             output_key=output_key,
-            report_key=None,
+            report_key=report_key,
             details=result.details,
         )
         return _job_response(job)
@@ -630,7 +703,7 @@ async def word_to_pdf(
     job = _new_job(db, "word_to_pdf", original_name)
     try:
         items = [(item.filename or "document.docx", await item.read()) for item in files]
-        output_filename, payload, content_type, details = convert_word_files(items)
+        output_filename, payload, content_type, details = convert_word_files(items, preserve_pages=True)
         details["build"] = BUILD_VERSION
         output_key = f"jobs/{job.id}/{output_filename}"
         storage.put_bytes(output_key, payload, content_type)
@@ -732,6 +805,7 @@ def simple_edit_formatted_job(
         except json.JSONDecodeError:
             details = {}
         details["build"] = BUILD_VERSION
+        _invalidate_quality(details)
         details["simple_edit"] = {
             "action": request.action,
             "paragraphs_changed": changed,
@@ -811,6 +885,7 @@ def edit_paragraph_text(
         except json.JSONDecodeError:
             details = {}
         details["build"] = BUILD_VERSION
+        _invalidate_quality(details)
         details["text_edit"] = {
             "paragraph_index": request.paragraph_index,
             "paragraphs_changed": changed,
@@ -878,6 +953,7 @@ def edit_document_footer(
         except json.JSONDecodeError:
             details = {}
         details["build"] = BUILD_VERSION
+        _invalidate_quality(details)
         details["footer_edit"] = {
             "footer_parts_changed": changed_parts,
             "source_job_id": source_job.id,
@@ -949,6 +1025,7 @@ def update_document_toc(job_id: str, db: Session = Depends(get_db)) -> JobRespon
         except json.JSONDecodeError:
             details = {}
         details["build"] = BUILD_VERSION
+        _invalidate_quality(details)
         details["toc_update"] = {
             "entries": entries,
             "source_job_id": source_job.id,
@@ -1211,6 +1288,8 @@ def job_history(job_id: str, db: Session = Depends(get_db)) -> dict:
     _LABELS: dict[str, str] = {
         "format":               "Initial format",
         "format_batch":         "Batch format",
+        "format_quality":       "QA revision",
+        "format_batch_revision": "Batch edit / QA revision",
         "simple_edit":          "Formatting edit",
         "text_edit":            "Text edit",
         "footer_edit":          "Footer edit",
@@ -1271,6 +1350,8 @@ def job_history(job_id: str, db: Session = Depends(get_db)) -> dict:
             source_id = details.get(key, {}).get("source_job_id")
             if source_id:
                 break
+        if details.get("qa_revision", {}).get("source_job_id") and job.job_type in {"format_quality", "format_batch_revision"}:
+            source_id = details["qa_revision"]["source_job_id"]
         if not source_id:
             source_id = details.get("source_format_job_id")
         current_id = source_id
@@ -1336,6 +1417,7 @@ def clean_document_spacing(
         except json.JSONDecodeError:
             details = {}
         details["build"] = BUILD_VERSION
+        _invalidate_quality(details)
         details["clean_spacing"] = {
             "paragraphs_changed": changed,
             "source_job_id": source_job.id,
@@ -1392,8 +1474,8 @@ def download_job(job_id: str, db: Session = Depends(get_db)) -> Response:
 @app.get(f"{API_PREFIX}/jobs/{{job_id}}/report")
 def download_report(job_id: str, db: Session = Depends(get_db)) -> Response:
     job = db.get(Job, job_id)
-    if not job or not job.report_key:
-        raise HTTPException(status_code=404, detail="Report not found.")
+    if not job or not job.report_key or json.loads(job.meta_json or "{}").get("qa_stale"):
+        raise HTTPException(status_code=404, detail="Current report not found. Re-run formatter QA after editing.")
     try:
         payload = storage.get_bytes(job.report_key)
     except StorageError as exc:
@@ -1403,3 +1485,95 @@ def download_report(job_id: str, db: Session = Depends(get_db)) -> Response:
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="validation_report.txt"'},
     )
+
+
+@app.post(f"{API_PREFIX}/formatter/jobs/{{job_id}}/quality", response_model=JobResponse)
+def rerun_formatter_quality(job_id: str, request: FormatterQualityRequest, db: Session = Depends(get_db)):
+    job, details = _formatter_job(db, job_id)
+    try:
+        payload = storage.get_bytes(job.output_key)
+        return _quality_revision(db, job, details, payload, request.mode, request.vision)
+    except StorageError as exc:
+        raise _storage_http_error(exc) from exc
+    except Exception as exc:
+        logger.exception("Formatter QA failed")
+        raise HTTPException(status_code=422, detail="QA could not complete. The previous revision was retained.") from exc
+
+
+@app.get(f"{API_PREFIX}/formatter/jobs/{{job_id}}/quality-pdf")
+def formatter_quality_pdf(job_id: str, db: Session = Depends(get_db)):
+    job, details = _formatter_job(db, job_id)
+    export = details.get("qa_pdf")
+    if not export or details.get("qa_stale"):
+        raise HTTPException(status_code=404, detail="No current QA PDF export. Run Full QA or Agent mode.")
+    batch = job.output_filename.lower().endswith(".zip")
+    try:
+        if fingerprint(storage.get_bytes(job.output_key)) != export["sha256"]:
+            raise HTTPException(status_code=409, detail="The document changed; run QA again.")
+        payload = storage.get_bytes(f"jobs/{job.id}/qa-export.{ 'zip' if batch else 'pdf' }")
+        return Response(content=payload, media_type="application/zip" if batch else "application/pdf",
+                        headers={"Content-Disposition": f'attachment; filename="{_safe_stem(export["filename"])}.{ "zip" if batch else "pdf" }"'})
+    except StorageError as exc:
+        raise _storage_http_error(exc) from exc
+
+
+def _batch_payload(db, job_id):
+    job, details = _formatter_job(db, job_id)
+    if not job.output_filename.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="Select a formatted ZIP batch.")
+    return job, details, storage.get_bytes(job.output_key)
+
+
+@app.get(f"{API_PREFIX}/formatter/jobs/{{job_id}}/chapters")
+def formatter_chapters(job_id: str, db: Session = Depends(get_db)):
+    try:
+        job, details, payload = _batch_payload(db, job_id)
+        return {"chapters": chapter_members(payload)}
+    except StorageError as exc:
+        raise _storage_http_error(exc) from exc
+
+
+@app.get(f"{API_PREFIX}/formatter/jobs/{{job_id}}/chapter-paragraphs")
+def formatter_chapter_paragraphs(job_id: str, chapter: str = Query(..., max_length=500), db: Session = Depends(get_db)):
+    try:
+        _, _, payload = _batch_payload(db, job_id)
+        return {"paragraphs": get_editable_paragraphs(chapter_bytes(payload, chapter))}
+    except StorageError as exc:
+        raise _storage_http_error(exc) from exc
+    except (ValueError, SimpleEditingError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get(f"{API_PREFIX}/formatter/jobs/{{job_id}}/chapter-preview")
+def formatter_chapter_preview(job_id: str, chapter: str = Query(..., max_length=500), db: Session = Depends(get_db)):
+    try:
+        _, _, payload = _batch_payload(db, job_id)
+        _, pdf, _, _ = convert_word_files([(Path(chapter).name, chapter_bytes(payload, chapter))], preserve_pages=True)
+        return Response(content=pdf, media_type="application/pdf")
+    except StorageError as exc:
+        raise _storage_http_error(exc) from exc
+    except (ValueError, SimpleEditingError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post(f"{API_PREFIX}/formatter/jobs/{{job_id}}/chapter-edit", response_model=JobResponse)
+def formatter_chapter_edit(job_id: str, request: BatchChapterEditRequest, db: Session = Depends(get_db)):
+    try:
+        job, details, payload = _batch_payload(db, job_id)
+        chapter = chapter_bytes(payload, request.chapter)
+        if request.action == "replace_text":
+            if len(request.paragraph_indices) != 1 or request.text is None:
+                raise ValueError("Select exactly one paragraph and enter replacement text.")
+            edited, _ = replace_paragraph_text(chapter, request.paragraph_indices[0], request.text)
+        elif request.action == "update_toc":
+            edited, _ = regenerate_toc(chapter)
+        else:
+            edited, _ = apply_simple_edits(chapter, request.paragraph_indices, request.action)
+        payload = replace_chapters(payload, {request.chapter: edited})
+        # All prior PDF exports are invalidated by a batch edit. Re-check the
+        # entire course structurally, then allow an explicit rendered QA run.
+        return _quality_revision(db, job, details, payload, "structural", False, batch_edit=True)
+    except StorageError as exc:
+        raise _storage_http_error(exc) from exc
+    except (ValueError, SimpleEditingError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

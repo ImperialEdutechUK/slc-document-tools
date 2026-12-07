@@ -464,6 +464,8 @@ def apply_simple_edits(
 ) -> tuple[bytes, int]:
     allowed_actions = {
         "heading1",
+        "heading2",
+        "heading3",
         "bullets",
         "numbering",
         "references_bullets",
@@ -533,8 +535,8 @@ def apply_simple_edits(
             if paragraph_index not in requested or not _is_user_editable(child):
                 continue
 
-            if action == "heading1":
-                apply_heading_style(child, "Heading1")
+            if action in {"heading1", "heading2", "heading3"}:
+                apply_heading_style(child, "Heading" + action[-1])
             elif action in {"bullets", "numbering"}:
                 _set_list_numbering(child, num_id)
             elif action == "normal":
@@ -1350,17 +1352,25 @@ def edit_footer(
         source.close()
 
 
-def _remove_existing_toc_bookmarks(body: ET.Element) -> None:
-    toc_ids: set[str] = set()
-    for paragraph in body.iter(wt("p")):
-        for bookmark in list(paragraph.findall(wt("bookmarkStart"))):
-            name = bookmark.get(wt("name"), "")
-            if name.startswith("_Toc"):
-                toc_ids.add(bookmark.get(wt("id"), ""))
-                paragraph.remove(bookmark)
-        for bookmark in list(paragraph.findall(wt("bookmarkEnd"))):
-            if bookmark.get(wt("id"), "") in toc_ids:
-                paragraph.remove(bookmark)
+def _remove_existing_toc_bookmarks(body: ET.Element, start: int, end: int) -> None:
+    children = list(body)
+    cached_targets = {link.get(wt("anchor")) for child in children[start:end + 1]
+                      for link in child.iter(wt("hyperlink"))}
+    body_targets = {link.get(wt("anchor")) for child in children[:start] + children[end + 1:]
+                    for link in child.iter(wt("hyperlink"))}
+    body_instructions = " ".join(node.text or "" for child in children[:start] + children[end + 1:]
+                                 for node in child.iter(wt("instrText")))
+    parents = {child: parent for parent in body.iter() for child in parent}
+    toc_ids = set()
+    for bookmark in list(body.iter(wt("bookmarkStart"))):
+        name = bookmark.get(wt("name"), "")
+        if (name.startswith("_Toc") and name in cached_targets
+                and name not in body_targets and name not in body_instructions):
+            toc_ids.add(bookmark.get(wt("id")))
+            parents[bookmark].remove(bookmark)
+    for bookmark in list(body.iter(wt("bookmarkEnd"))):
+        if bookmark.get(wt("id")) in toc_ids:
+            parents[bookmark].remove(bookmark)
 
 
 def _paragraph_has_page_break(paragraph: ET.Element) -> bool:
@@ -1451,7 +1461,7 @@ def regenerate_toc(docx_bytes: bytes) -> tuple[bytes, int]:
             raise SimpleEditingError("The document body could not be found.")
 
         start, end = _find_toc_span(body)
-        _remove_existing_toc_bookmarks(body)
+        _remove_existing_toc_bookmarks(body, start, end)
 
         # Remove the old cached TOC and its following page break, then rebuild
         # it from the document's current Heading 1-3 text and page-break rules.

@@ -1,9 +1,13 @@
+# V31 Document Formatter upgrade
+
+The current release adds source-aware QA, guarded formatter automation, rendered layout and TOC validation, batch chapter preview/editing, consolidated course reports and direct batch PDF export. See [RELEASE_V31.md](RELEASE_V31.md) for installation, limits and tests. V30 image workflows remain included.
+
 
 **New v30 image relevance protection:** See [RELEASE_V30.md](RELEASE_V30.md) for Strict/Balanced course subject lock, optional OpenRouter visual verification, automatic rejection of off-topic stock photos, and required human approval for DOCX/ZIP images.
 
 ## Latest fix — Find & Add Images v28 (matching course + headings)
 
-**Current release: v28.** A successful Pixabay API key alone cannot ensure relevant pictures. v28 examines the course title, local paragraphs and chapter context, translates headings into realistic stock-photo scenes, matches Pixabay tags by photographic meaning instead of exact academic words, and adds a broader-query fallback. **Nothing is preselected** in the image preview: approve only suitable photos. No Freepik image credits are used unless explicitly enabled. See [RELEASE_V28.md](RELEASE_V28.md) for the fix, Railway settings, deployment and testing.
+**Historical release v28.** A successful Pixabay API key alone cannot ensure relevant pictures. v28 examines the course title, local paragraphs and chapter context, translates headings into realistic stock-photo scenes, matches Pixabay tags by photographic meaning instead of exact academic words, and adds a broader-query fallback. **Nothing is preselected** in the image preview: approve only suitable photos. No Freepik image credits are used unless explicitly enabled. See [RELEASE_V28.md](RELEASE_V28.md) for the fix, Railway settings, deployment and testing.
 
 ## Earlier fix — Find & Add Images v27
 
@@ -81,7 +85,7 @@ The formatter can now process a ZIP of course documents in one job:
 - Eligible DOCX files reuse the existing formatter and linked-image workflow.
 - One document failure does not stop the remaining batch.
 - The result ZIP contains only `formatted/` and `skipped/`. No report folder or batch report file is added.
-- Batch cover chapter/unit titles are derived from each DOCX filename while Awarding Body and Course Name remain shared inputs.
+- Enter a Unit name to use on every cover in a ZIP batch. Awarding Body and Course Name are also shared inputs.
 
 New linked-image automation is included:
 

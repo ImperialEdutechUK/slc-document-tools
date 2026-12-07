@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import unittest
 from io import BytesIO
+from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -73,6 +75,32 @@ class StorageEndpointTests(unittest.TestCase):
         )
         self.assertEqual(503, response.status_code)
         self.assertIn("credentials", response.json()["detail"])
+
+    @patch("app.main.storage.put_bytes")
+    def test_word_to_pdf_keeps_blank_second_page(self, save):
+        rendered_pdf = self.pdf()
+        uploaded_docx = b"uploaded-docx"
+
+        def render(command, **kwargs):
+            source = Path(command[-1])
+            self.assertEqual(uploaded_docx, source.read_bytes())
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / source.with_suffix(".pdf").name).write_bytes(rendered_pdf)
+            return CompletedProcess(command, 0)
+
+        with (
+            patch("app.services.word_to_pdf.shutil.which", return_value="soffice"),
+            patch("app.services.word_to_pdf._require_exact_garamond", return_value="Garamond"),
+            patch("app.services.word_to_pdf.subprocess.run", side_effect=render),
+        ):
+            response = self.client.post(
+                "/api/v1/word-to-pdf",
+                files={"files": ("example.docx", uploaded_docx)},
+            )
+
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual(0, response.json()["details"]["second_blank_pages_removed"])
+        self.assertEqual(rendered_pdf, save.call_args.args[1])
 
 
 if __name__ == "__main__":

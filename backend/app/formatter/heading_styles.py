@@ -1,9 +1,4 @@
-"""Reliable heading detection and style normalisation for WordprocessingML.
-
-The formatter uses visible outline numbering as the source of truth.  It can
-therefore correct a paragraph that already has the wrong Heading style, while
-leaving unnumbered body text and ordinary bold paragraphs unchanged.
-"""
+"""Shared WordprocessingML heading style and numbering helpers."""
 
 from __future__ import annotations
 
@@ -46,8 +41,6 @@ _UNIT_RE = re.compile(
     r"^(?:unit|chapter|module|section)\s+\d{1,3}\b",
     re.IGNORECASE,
 )
-
-_TOC_STYLES = {"TOC1", "TOC2", "TOC3", "TOCHeading", "TOC-Heading"}
 
 # Direct paragraph properties that otherwise override the template's heading
 # spacing, alignment and outline settings.
@@ -158,23 +151,12 @@ def expected_heading_style(text: str) -> str | None:
     return None
 
 
-def paragraph_text(paragraph: ET.Element) -> str:
-    return "".join(
-        text_node.text or "" for text_node in paragraph.iter(qn("t"))
-    ).strip()
-
-
 def _ensure_ppr(paragraph: ET.Element) -> ET.Element:
     ppr = paragraph.find(qn("pPr"))
     if ppr is None:
         ppr = ET.Element(qn("pPr"))
         paragraph.insert(0, ppr)
     return ppr
-
-
-def _style_value(ppr: ET.Element) -> str:
-    style = ppr.find(qn("pStyle"))
-    return style.get(qn("val"), "") if style is not None else ""
 
 
 def _set_style(ppr: ET.Element, style_name: str) -> None:
@@ -197,14 +179,15 @@ def _remove_children_by_local_name(
             parent.remove(child)
 
 
-def _clear_conflicting_formatting(paragraph: ET.Element, ppr: ET.Element) -> None:
+def _clear_conflicting_formatting(
+    paragraph: ET.Element, ppr: ET.Element, *, preserve_numbering: bool
+) -> None:
     _remove_children_by_local_name(ppr, _PARAGRAPH_OVERRIDES)
 
-    # Manual visible numbering and automatic list numbering together would
-    # display duplicate numbers.  Remove numPr only for paragraphs that have
-    # already been confidently identified from visible numbering.
+    # Formatting the source keeps real heading numbering. The manual editor
+    # can also convert a list item to a heading and removes list numbering.
     num_pr = ppr.find(qn("numPr"))
-    if num_pr is not None:
+    if num_pr is not None and not preserve_numbering:
         ppr.remove(num_pr)
 
     paragraph_run_properties = ppr.find(qn("rPr"))
@@ -219,7 +202,9 @@ def _clear_conflicting_formatting(paragraph: ET.Element, ppr: ET.Element) -> Non
         _remove_children_by_local_name(run_properties, _RUN_OVERRIDES)
 
 
-def apply_heading_style(paragraph: ET.Element, style_name: str = "Heading1") -> None:
+def apply_heading_style(
+    paragraph: ET.Element, style_name: str = "Heading1", *, preserve_numbering: bool = False
+) -> None:
     """Apply a template heading style and remove direct formatting that masks it.
 
     This is used by the lightweight document editor so that choosing Heading 1
@@ -230,61 +215,5 @@ def apply_heading_style(paragraph: ET.Element, style_name: str = "Heading1") -> 
 
     ppr = _ensure_ppr(paragraph)
     _set_style(ppr, style_name)
-    _clear_conflicting_formatting(paragraph, ppr)
+    _clear_conflicting_formatting(paragraph, ppr, preserve_numbering=preserve_numbering)
 
-
-def promote_manual_numbered_headings(out_body: ET.Element) -> int:
-    """Apply or correct heading styles throughout the document body.
-
-    Visible numbering is used to infer levels for ordinary numbered text.  A
-    content paragraph that the author explicitly marked as Heading 2 is treated
-    as the main topic and promoted to Heading 1, including a numbered topic.
-    Paragraphs nested inside tables are included, while TOC content and cover
-    text boxes remain untouched.
-    """
-    changed = 0
-
-    # Cover-page text is stored inside Word text boxes.  It can contain values
-    # such as "Unit 12 Chapter 1", but its template formatting must not be
-    # replaced with document-body heading styles.
-    text_box_paragraphs = {
-        paragraph
-        for text_box in out_body.iter(qn("txbxContent"))
-        for paragraph in text_box.iter(qn("p"))
-    }
-
-    for paragraph in list(out_body.iter(qn("p"))):
-        if paragraph in text_box_paragraphs:
-            continue
-        text = paragraph_text(paragraph)
-        ppr = _ensure_ppr(paragraph)
-        current_style = _style_value(ppr)
-        if current_style in _TOC_STYLES or current_style.startswith("TOC"):
-            continue
-
-        expected_style = expected_heading_style(text)
-
-        # In source documents, authors deliberately use Heading 2 to identify
-        # the main topic.  That explicit authoring signal takes precedence over
-        # inferred numbering and is mapped to the template's Heading 1 style.
-        if current_style == "Heading2":
-            clean = normalise_heading_text(text)
-            if (
-                clean
-                and clean.casefold() not in {"references", "table of contents"}
-                and not re.search(r"\bimage\s+\d+\s*$", clean, re.IGNORECASE)
-            ):
-                expected_style = "Heading1"
-
-        if expected_style is None:
-            continue
-
-        _set_style(ppr, expected_style)
-        _clear_conflicting_formatting(paragraph, ppr)
-
-        # Count paragraphs processed even when their paragraph style was
-        # already correct, because conflicting direct formatting may still
-        # have been normalised.
-        changed += 1
-
-    return changed
