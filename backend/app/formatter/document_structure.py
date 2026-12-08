@@ -10,6 +10,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 
 from .heading_detection import flow_paragraphs, paragraph_text
+from .image_placement import extract_placeholder_number
 
 WNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XMLNS = "http://www.w3.org/XML/1998/namespace"
@@ -94,8 +95,8 @@ def collapse_excess_blank_paragraphs(
     Uploaded source documents sometimes carry a long run of blank lines
     (leftover spacer paragraphs from manual formatting) that has no visible
     effect other than pushing a full extra blank page into the output. This
-    trims those runs while leaving a single blank paragraph in place so any
-    intentional spacing is preserved, and never touches a paragraph that
+    removes empty headings that only carry styling, and trims other runs
+    while leaving a single blank paragraph in place. It never touches a paragraph that
     carries pagination-relevant properties (a manual page break, a section
     break, list numbering, or an explicit page-break-before flag) since
     those are never purely decorative.
@@ -143,6 +144,13 @@ def collapse_excess_blank_paragraphs(
         if child.tag in (wt("bookmarkStart"), wt("bookmarkEnd")):
             continue
         if is_collapsible_blank(child):
+            if _is_heading_style(_paragraph_style(child)) and all(
+                node.tag in {wt("p"), wt("pPr"), wt("pStyle"), wt("r"), wt("t")}
+                for node in child.iter()
+            ):
+                body.remove(child)
+                removed += 1
+                continue
             run.append(child)
         else:
             flush()
@@ -151,24 +159,13 @@ def collapse_excess_blank_paragraphs(
     return removed
 
 
-def _headings_immediately_following_another_heading(
+def _headings_without_intervening_content(
     body: ET.Element,
 ) -> set[ET.Element]:
-    """Identify heading paragraphs that come immediately after another
-    heading paragraph in the top-level document flow, with absolutely
-    nothing — not even a blank paragraph — between them.
-
-    These don't need a forced page break of their own: two heading titles
-    stacked directly on top of each other with nothing to read in between
-    just produces an orphan page holding a single line of text. A blank
-    paragraph in between is deliberately NOT treated as bridgeable here:
-    it usually signals the author's own intentional spacing/separation
-    between two unrelated sections (e.g. a title page followed by a
-    section heading), and collapsing across it would wrongly merge pages
-    that were meant to stay apart.
-    """
+    """Find adjacent headings and subsections separated only by image markers."""
     result: set[ET.Element] = set()
-    prev_heading: ET.Element | None = None
+    prev_style = ""
+    image_marker_between = False
 
     for child in list(body):
         if child.tag in (wt("bookmarkStart"), wt("bookmarkEnd")):
@@ -177,16 +174,24 @@ def _headings_immediately_following_another_heading(
             continue
 
         if child.tag != wt("p"):
-            prev_heading = None
+            prev_style = ""
+            image_marker_between = False
             continue
 
-        is_heading = _is_heading_style(_paragraph_style(child))
-        if is_heading:
-            if prev_heading is not None:
+        style = _paragraph_style(child)
+        text = paragraph_text(child)
+        if _is_heading_style(style) and text.strip():
+            if prev_style and (not image_marker_between or style > prev_style):
                 result.add(child)
-            prev_heading = child
+            prev_style = style
+            image_marker_between = False
+        elif (prev_style and extract_placeholder_number(text) is not None
+              and not any(node.tag in {wt("drawing"), wt("pict"), wt("sectPr"), wt("br"), wt("pageBreakBefore")}
+                          for node in child.iter())):
+            image_marker_between = True
         else:
-            prev_heading = None
+            prev_style = ""
+            image_marker_between = False
 
     return result
 
@@ -221,11 +226,11 @@ def force_headings_to_new_pages(
         for child in list(parent)
     }
 
-    headings_after_headings = _headings_immediately_following_another_heading(body)
+    headings_after_headings = _headings_without_intervening_content(body)
 
     governed = 0
     for paragraph in body.iter(wt("p")):
-        if not _is_heading_style(_paragraph_style(paragraph)):
+        if not _is_heading_style(_paragraph_style(paragraph)) or not paragraph_text(paragraph).strip():
             continue
 
         # Text inside a drawing/text box is not part of the document's normal
@@ -247,11 +252,8 @@ def force_headings_to_new_pages(
             continue
 
         if paragraph in headings_after_headings:
-            # This heading immediately follows another heading with no body
-            # content in between (e.g. a section title immediately followed
-            # by its first sub-heading). Forcing a new page here would strand
-            # the previous heading alone on its own near-empty page, so let
-            # this one flow directly after it instead.
+            # Keep a heading and its first subsection on the same page when
+            # only unresolved image markers, if any, separate them.
             continue
 
         _insert_page_break_before(_ensure_p_pr(paragraph))
@@ -358,8 +360,7 @@ def collect_toc_entries_and_bookmark_headings(
     already-decided ``pageBreakBefore`` state directly rather than
     re-deriving it: a heading that carries the flag starts a new numbered
     page; a heading without it (either the very first heading, or one
-    immediately following another heading with nothing between them, see
-    ``_headings_immediately_following_another_heading``) shares the
+    following another heading without intervening content) shares the
     previous heading's page.
 
     The resulting page numbers are a best-effort approximation, not a true

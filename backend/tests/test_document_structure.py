@@ -4,7 +4,9 @@ import xml.etree.ElementTree as ET
 from app.formatter.document_structure import (
     WNS,
     apply_clean_pagination,
+    collapse_excess_blank_paragraphs,
     force_headings_to_new_pages,
+    make_page_break_paragraph,
     make_toc_elements,
     wt,
 )
@@ -94,6 +96,24 @@ class DocumentStructureTests(unittest.TestCase):
         self.assertIsNone(
             heading.find("./" + wt("pPr") + "/" + wt("pageBreakBefore"))
         )
+
+    def test_empty_heading_and_image_marker_do_not_strand_a_section_heading(self):
+        body = ET.Element(wt("body"))
+        empty_heading = make_paragraph("", "Heading1")
+        manual_break = make_page_break_paragraph()
+        section = make_paragraph("1 Understanding equality", "Heading1")
+        marker = make_paragraph("Image 1")
+        subsection = make_paragraph("Equal opportunity", "Heading2")
+        teaching = make_paragraph("Equal opportunity requires fair treatment.")
+        next_subsection = make_paragraph("Equal treatment", "Heading2")
+        body.extend([empty_heading, manual_break, section, marker, subsection, teaching, next_subsection])
+
+        self.assertEqual(collapse_excess_blank_paragraphs(body), 1)
+        self.assertEqual(force_headings_to_new_pages(body), 3)
+        self.assertEqual(list(body), [manual_break, section, marker, subsection, teaching, next_subsection])
+        page_before = wt("pPr") + "/" + wt("pageBreakBefore")
+        self.assertIsNone(subsection.find(page_before))
+        self.assertIsNotNone(next_subsection.find(page_before))
 
 
 if __name__ == "__main__":
