@@ -9,6 +9,13 @@ from .heading_styles import qn
 REL_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
 QUALIFICATION_REF = re.compile(r"\(\s*(\d{3}\s*/\s*\d{4}\s*/\s*\d)\s*\)\s*$")
 UNIT_REF = re.compile(r"\(\s*([A-Z]\s*/\s*\d{3}\s*/\s*\d{4})\s*\)\s*$", re.I)
+QUALIFICATION_NUMBER_LINE = re.compile(
+    r"qualification\s+(?:reference\s+)?number\s*[:：]?\s*(\d{3}\s*/\s*\d{4}\s*/\s*\d)", re.I,
+)
+UNIT_NUMBER_AND_REFERENCE = re.compile(
+    r"unit\s+(\d{1,3})\s*\|\s*([A-Z]\s*/\s*\d{3}\s*/\s*\d{4})", re.I,
+)
+CHAPTER_NUMBER_LINE = re.compile(r"chapter\s+(\d{1,3})", re.I)
 AWARDING_BODY = re.compile(
     r"^(NCFE\s+CACHE|NCFE|CACHE|OTHM|QUALIFI|ATHE|Pearson(?:\s+BTEC)?|"
     r"Highfield|City\s*(?:&|and)\s*Guilds|AIM(?:\s+Qualifications)?|TQUK|Open Awards)\b",
@@ -205,15 +212,14 @@ def _complete(fields, after_slc_cover):
 def detect_details_page(body, toc):
     """Recognise a coherent metadata block in the leading document flow."""
     nodes = list(body)
-    toc_titles = {entry.key for entry in toc.entries}
     cover = _slc_cover(nodes, toc.nodes)
     if cover is None:
-        return _academic_details(nodes, toc.nodes, toc_titles)
+        return _academic_details(nodes, toc)
 
     removed = set(cover.nodes)
     start = next((index for index, node in enumerate(nodes)
                   if node not in removed and not _is_toc_block(node, toc.nodes)), len(nodes))
-    details = _academic_details(nodes[start:], toc.nodes, toc_titles, after_slc_cover=True)
+    details = _academic_details(nodes[start:], toc, after_slc_cover=True)
     if details.status == "identified":
         return DetailsPage("identified", "slc_cover_and_academic_details",
                            {**cover.fields, **details.fields}, cover.nodes + details.nodes)
@@ -232,7 +238,70 @@ def _followed_by_separator(nodes, toc_nodes):
     return False
 
 
-def _academic_details(nodes, toc_nodes, toc_titles, *, after_slc_cover=False):
+def _owns_only_toc_bookmarks(paragraph, toc_anchors):
+    """Permit paired TOC targets that will disappear with the source TOC."""
+    starts = []
+    ends = []
+    for node in paragraph.iter():
+        if node.tag == qn("bookmarkStart") and node.get(qn("name")) in toc_anchors:
+            starts.append(node.get(qn("id")))
+        elif node.tag == qn("bookmarkEnd"):
+            ends.append(node.get(qn("id")))
+        elif node.tag in PROTECTED or node.tag.rsplit("}", 1)[-1] in {
+            "drawing", "pict", "txbxContent", "oMath", "oMathPara", "sym", "contentPart",
+        }:
+            return False
+    return None not in starts + ends and sorted(starts) == sorted(ends)
+
+
+def _numbered_details(nodes, toc_nodes, toc_anchors):
+    """Recognise the centred qualification, unit and chapter title page."""
+    lines = []
+    for index, node in enumerate(nodes[:80]):
+        if _is_toc_block(node, toc_nodes):
+            return None
+        if _layout_only(node) and not (_page_break(node) or _section_break(node)):
+            continue
+        if (node.tag != qn("p") or property_value(node, "pPr/jc") != "center"
+                or not _owns_only_toc_bookmarks(node, toc_anchors)):
+            return None
+        line = _words(paragraph_text(node))
+        if not line or len(line) > 250:
+            return None
+        lines.append(line)
+        ends_page = _page_break(node) or _section_break(node)
+        if len(lines) == 6:
+            break
+        if ends_page:
+            return None
+    else:
+        return None
+
+    qualification, number_line, unit_line, unit_name, chapter_line, chapter_title = lines
+    number = QUALIFICATION_NUMBER_LINE.fullmatch(number_line)
+    unit = UNIT_NUMBER_AND_REFERENCE.fullmatch(unit_line)
+    chapter = CHAPTER_NUMBER_LINE.fullmatch(chapter_line)
+    if not (number and unit and chapter and
+            (ends_page or _followed_by_separator(nodes[index + 1:], toc_nodes))):
+        return None
+    fields = {}
+    if not _record(fields, "qualification", qualification):
+        return None
+    fields.update(
+        qualification_reference=re.sub(r"\s+", "", number[1]), unit_number=unit[1],
+        unit_reference=re.sub(r"\s+", "", unit[2]), unit_name=unit_name,
+        chapter_number=chapter[1], chapter_title=chapter_title,
+    )
+    return DetailsPage("identified", fields=fields, nodes=_bookended_prefix(nodes, index + 1, toc_nodes))
+
+
+def _academic_details(nodes, toc, *, after_slc_cover=False):
+    toc_nodes = toc.nodes
+    toc_anchors = {entry.anchor for entry in toc.entries if entry.anchor.casefold().startswith("_toc")}
+    numbered = _numbered_details(nodes, toc_nodes, toc_anchors)
+    if numbered is not None:
+        return numbered
+    toc_titles = {entry.key for entry in toc.entries}
     fields = {}
     metadata_prefix = False
     labelled = False

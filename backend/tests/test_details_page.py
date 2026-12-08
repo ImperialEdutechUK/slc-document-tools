@@ -6,6 +6,7 @@ from docx import Document
 from docx.enum.section import WD_SECTION_START
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 import fitz
 import pytest
@@ -138,6 +139,54 @@ def test_implicit_details_page_with_centre_aligned_source_metadata(blank_count):
     assert report["details_page"]["status"] == "removed"
     assert report["details_page"]["fields"]["unit_name"] == "Leading Effective Practice"
     assert report["details_page"]["fields"]["qualification_reference"] == "603/4888/4"
+    assert report["unmatched_source_paragraphs"] == 0
+
+
+@pytest.mark.parametrize("chapter_bookmark", ["_Toc123", "PersonalBookmark"])
+def test_numbered_details_with_pipe_unit_reference_and_bookmarked_heading(chapter_bookmark):
+    doc = Document()
+    details = [
+        ("NCFE Level 2 Certificate in Principles of Business Administration", "Normal"),
+        ("Qualification number 601/7071/2", "Normal"),
+        ("Unit 18  |  K/507/5911", "Normal"),
+        ("Principles of Equality and Diversity in the Workplace", "Title"),
+        ("Chapter 1", "Heading 1"),
+        ("The Implications of Equality Legislation", "Heading 2"),
+    ]
+    for text, style in details:
+        paragraph = doc.add_paragraph(text, style)
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        if text == "Chapter 1":
+            start = OxmlElement("w:bookmarkStart")
+            start.set(qn("w:id"), "1")
+            start.set(qn("w:name"), chapter_bookmark)
+            end = OxmlElement("w:bookmarkEnd")
+            end.set(qn("w:id"), "1")
+            paragraph._p.insert(1, start)
+            paragraph._p.append(end)
+    doc.add_page_break()
+    add_chapter(doc)
+    first_entry = next(p for p in doc.paragraphs if p.text == "1.1 Safe handling\t2")
+    toc_entry = first_entry.insert_paragraph_before("Chapter 1\t1", style="TOC 2")
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("w:anchor"), "_Toc123")
+    for run in list(toc_entry.runs):
+        link.append(run._r)
+    toc_entry._p.append(link)
+
+    source = serialise(doc)
+    output = format_doc(source)
+    report = run_quality(output, source).report
+    if chapter_bookmark == "PersonalBookmark":
+        assert [text for text, _ in body_rows(output)[:len(details)]] == [
+            " ".join(text.split()) for text, _ in details
+        ]
+        assert report["details_page"]["status"] == "uncertain"
+    else:
+        assert body_rows(output) == CONTENT
+        assert report["details_page"]["status"] == "removed"
+        assert report["details_page"]["fields"]["unit_reference"] == "K/507/5911"
+        assert report["details_page"]["fields"]["chapter_title"] == details[-1][0]
     assert report["unmatched_source_paragraphs"] == 0
 
 

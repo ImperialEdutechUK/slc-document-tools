@@ -377,6 +377,11 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
       <div className="qa-actions">
         <button type="button" className="button primary" disabled={disabled} onClick={() => run("full")}>{batch ? "Full QA & batch PDF export" : "Full QA & PDF export"}</button>
         <button type="button" className="button secondary" disabled={disabled} onClick={() => run("agent")}>Run formatter agent</button>
+        {job.download_url && (
+          <a className="button secondary" href={apiUrl(job.download_url)}>
+            {batch ? "Download Word documents (ZIP)" : "Download Word document (DOCX)"}
+          </a>
+        )}
         {pdfUrl && (
           <a className="button primary" href={apiUrl(pdfUrl)}>
             {batch ? "Download generated PDFs (ZIP)" : "Download checked PDF"}
