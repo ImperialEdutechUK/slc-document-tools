@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 import re
+import xml.etree.ElementTree as ET
 
 from .heading_detection import paragraph_style, paragraph_text, property_value, title_parts
 from .heading_styles import normalise_heading_text, qn
@@ -213,6 +214,9 @@ def _complete(fields, after_slc_cover):
 def detect_details_page(body, toc):
     """Recognise a coherent metadata block in the leading document flow."""
     nodes = list(body)
+    retained = _retained_qualification_unit_chapter(nodes, toc.nodes)
+    if retained is not None:
+        return retained
     cover = _slc_cover(nodes, toc.nodes)
     if cover is None:
         details = _academic_details(nodes, toc)
@@ -234,6 +238,109 @@ def detect_details_page(body, toc):
                            {**cover.fields, **details.fields}, cover.nodes + details.nodes)
     cover.reason = details.reason
     return cover
+
+
+def _retained_qualification_unit_chapter(nodes, toc_nodes):
+    """Recognise an unlabelled details page whose titles span several lines."""
+    lines = []
+    boundary = False
+    for node in nodes[:80]:
+        if _is_toc_block(node, toc_nodes):
+            boundary = True
+            break
+        if _layout_only(node):
+            if _page_break(node) or _section_break(node):
+                boundary = True
+                break
+            continue
+        if node.tag != qn("p") or any(child.tag in PROTECTED or child.tag in {
+            qn("drawing"), qn("pict"), qn("txbxContent")
+        } for child in node.iter()):
+            return None
+        value = _words(paragraph_text(node))
+        if not value:
+            return None
+        lines.append((node, value))
+        if len(lines) > 13:
+            return None
+        if _page_break(node) or _section_break(node):
+            boundary = True
+            break
+
+    if not boundary or len(lines) < 7:
+        return None
+    values = [value for _, value in lines]
+    qref_index = next((i for i in range(1, min(4, len(values)))
+                       if QUALIFICATION_REF.fullmatch(values[i])), None)
+    if qref_index is None or not (1 <= qref_index <= 3):
+        return None
+    qualification = " ".join(values[:qref_index])
+    award = AWARDING_BODY.match(qualification)
+    if not award or not CREDENTIAL.match(qualification[award.end():].strip()):
+        return None
+    unit_index = qref_index + 1
+    unit = NUMBERED_LABEL.fullmatch(values[unit_index]) if unit_index < len(values) else None
+    if not unit or unit[1].casefold() != "unit" or unit[3]:
+        return None
+    unit_ref_index = next((i for i in range(unit_index + 2, min(unit_index + 5, len(values)))
+                           if UNIT_REFERENCE_LINE.fullmatch(values[i])), None)
+    if unit_ref_index is None:
+        return None
+    chapter_index = unit_ref_index + 1
+    chapter = NUMBERED_LABEL.fullmatch(values[chapter_index]) if chapter_index < len(values) else None
+    if not chapter or chapter[1].casefold() != "chapter" or chapter[3]:
+        return None
+    chapter_lines = values[chapter_index + 1:]
+    if not 1 <= len(chapter_lines) <= 3:
+        return None
+    unit_title = " ".join(values[unit_index + 1:unit_ref_index])
+    chapter_title = " ".join(chapter_lines)
+    if not _valid_value("unit_name", unit_title) or not _valid_value("chapter_title", chapter_title):
+        return None
+
+    fields = {
+        "awarding_body": award[0],
+        "qualification": qualification[award.end():].strip(),
+        "qualification_reference": re.sub(r"\s+", "", QUALIFICATION_REF.fullmatch(values[qref_index])[1]),
+        "unit_number": unit[2],
+        "unit_name": unit_title,
+        "unit_reference": re.sub(r"\s+", "", values[unit_ref_index]),
+        "chapter_number": chapter[2],
+        "chapter_title": chapter_title,
+    }
+    return DetailsPage("formatted", "qualification_unit_chapter", fields,
+                       tuple(node for node, _ in lines))
+
+
+def style_retained_details_page(details):
+    """Style recognised metadata without changing any of its text or breaks."""
+    for index, paragraph in enumerate(details.nodes):
+        ppr = paragraph.find(qn("pPr"))
+        if ppr is None:
+            ppr = ET.Element(qn("pPr"))
+            paragraph.insert(0, ppr)
+        style = ppr.find(qn("pStyle"))
+        if style is None:
+            style = ET.Element(qn("pStyle"))
+            ppr.insert(0, style)
+        style.set(qn("val"), "Normal")
+        alignment = ppr.find(qn("jc"))
+        if alignment is None:
+            alignment = ET.SubElement(ppr, qn("jc"))
+        alignment.set(qn("val"), "center")
+        if index < len(details.nodes) - 1 and ppr.find(qn("keepNext")) is None:
+            ET.SubElement(ppr, qn("keepNext")).set(qn("val"), "1")
+        if ppr.find(qn("keepLines")) is None:
+            ET.SubElement(ppr, qn("keepLines")).set(qn("val"), "1")
+        for run in paragraph.iter(qn("r")):
+            rpr = run.find(qn("rPr"))
+            if rpr is None:
+                rpr = ET.Element(qn("rPr"))
+                run.insert(0, rpr)
+            bold = rpr.find(qn("b"))
+            if bold is None:
+                bold = ET.SubElement(rpr, qn("b"))
+            bold.set(qn("val"), "1")
 
 
 def _redundant_unit_title_after_toc(nodes, toc, fields):

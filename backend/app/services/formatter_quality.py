@@ -736,6 +736,7 @@ def report_text(reports, *, skipped=0, failures=()):
         if details := r.get('details_page'):
             descriptions = {
                 'removed': 'Identified and removed the original ' + details.get('kind', 'academic details').replace('_', ' ') + ' page.',
+                'formatted': 'Qualification, unit and chapter details page retained and styled.',
                 'retained': 'Identified source front matter that is still present in the output.',
                 'uncertain': 'Possible original details page retained for manual review.',
                 'not_detected': 'No original details page detected.',

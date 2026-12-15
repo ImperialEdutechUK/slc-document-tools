@@ -142,6 +142,40 @@ def test_implicit_details_page_with_centre_aligned_source_metadata(blank_count):
     assert report["unmatched_source_paragraphs"] == 0
 
 
+def test_split_qualification_unit_chapter_details_are_retained_and_bold():
+    lines = [
+        "NCFE CACHE Level 2 Certificate in Understanding Children and",
+        "Young People's Mental Health",
+        "(603/2813/7)",
+        "Unit 04",
+        "Understand the impact of children and young people’s mental",
+        "health concerns",
+        "T/616/8103",
+        "Chapter 01",
+        "Understand the impact mental health concerns can have on",
+        "children and young people",
+    ]
+    source_doc = Document()
+    for line in lines:
+        source_doc.add_paragraph(line)
+    add_chapter(source_doc)
+    source = serialise(source_doc)
+
+    output = format_doc(source)
+    formatted = Document(BytesIO(output))
+    details = [next(paragraph for paragraph in formatted.paragraphs if paragraph.text == line)
+               for line in lines]
+    assert [paragraph.text for paragraph in details] == lines
+    assert all(paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER for paragraph in details)
+    assert all(all(run.bold for run in paragraph.runs if run.text) for paragraph in details)
+    assert all(paragraph.style.name == "Normal" for paragraph in details)
+
+    checked = run_quality(output, source).report
+    assert checked["details_page"]["status"] == "formatted"
+    assert checked["unmatched_source_paragraphs"] == 0
+    assert "Details page: Qualification, unit and chapter details page retained and styled." in report_text({"Chapter.docx": checked})
+
+
 @pytest.mark.parametrize("chapter_bookmark", ["_Toc123", "PersonalBookmark"])
 def test_numbered_details_with_pipe_unit_reference_and_bookmarked_heading(chapter_bookmark):
     doc = Document()
