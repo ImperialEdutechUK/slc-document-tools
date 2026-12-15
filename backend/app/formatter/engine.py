@@ -12,7 +12,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 from docx import Document
 
-from .details_page import clear_leading_page_break, detect_details_page, style_retained_details_page
+from .details_page import clear_leading_page_break, detect_details_page
 from .heading_detection import SourceStyles, extract_source_toc, plan_headings
 from .heading_styles import apply_heading_style, demote_heading_style
 from .source_numbering import transplant_source_numbering, convert_manual_numbered_lists
@@ -948,9 +948,6 @@ def process(
             log.append(f"Details page review: {details_page.reason}")
 
         heading_plan = plan_headings(out_body, source_toc, source_styles)
-        if details_page.status == "formatted":
-            for paragraph in details_page.nodes:
-                heading_plan.levels.pop(paragraph, None)
         transplant_source_numbering(source_numbering, source_numbering_path, out_body, source_styles)
 
         ANS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -1098,9 +1095,6 @@ def process(
         # read the resulting Word section geometry instead of relying on stale
         # dimensions embedded in the historical cover template.
         set_a4_on_all_sections(out_body)
-        if details_page.status == "formatted":
-            style_retained_details_page(details_page)
-            log.append("✔ Retained and styled the qualification, unit and chapter details page")
         page_width_pt, page_height_pt = first_section_page_size_points(out_body)
 
         toc_entries = collect_toc_entries_and_bookmark_headings(out_body, start_page=2)

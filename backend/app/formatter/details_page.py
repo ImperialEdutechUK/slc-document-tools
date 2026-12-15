@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, field
 import re
-import xml.etree.ElementTree as ET
 
 from .heading_detection import paragraph_style, paragraph_text, property_value, title_parts
 from .heading_styles import normalise_heading_text, qn
@@ -214,9 +213,9 @@ def _complete(fields, after_slc_cover):
 def detect_details_page(body, toc):
     """Recognise a coherent metadata block in the leading document flow."""
     nodes = list(body)
-    retained = _retained_qualification_unit_chapter(nodes, toc.nodes)
-    if retained is not None:
-        return retained
+    split_details = _split_qualification_unit_chapter(nodes, toc.nodes)
+    if split_details is not None:
+        return split_details
     cover = _slc_cover(nodes, toc.nodes)
     if cover is None:
         details = _academic_details(nodes, toc)
@@ -232,6 +231,13 @@ def detect_details_page(body, toc):
     removed = set(cover.nodes)
     start = next((index for index, node in enumerate(nodes)
                   if node not in removed and not _is_toc_block(node, toc.nodes)), len(nodes))
+    split_start = next((index for index, node in enumerate(nodes)
+                        if node not in removed and not _is_toc_block(node, toc.nodes)
+                        and not _layout_only(node)), len(nodes))
+    split_details = _split_qualification_unit_chapter(nodes[split_start:], toc.nodes)
+    if split_details is not None:
+        return DetailsPage("identified", "slc_cover_and_qualification_unit_chapter",
+                           {**cover.fields, **split_details.fields}, cover.nodes + split_details.nodes)
     details = _academic_details(nodes[start:], toc, after_slc_cover=True)
     if details.status == "identified":
         return DetailsPage("identified", "slc_cover_and_academic_details",
@@ -240,11 +246,12 @@ def detect_details_page(body, toc):
     return cover
 
 
-def _retained_qualification_unit_chapter(nodes, toc_nodes):
+def _split_qualification_unit_chapter(nodes, toc_nodes):
     """Recognise an unlabelled details page whose titles span several lines."""
     lines = []
     boundary = False
-    for node in nodes[:80]:
+    last_index = 0
+    for index, node in enumerate(nodes[:80]):
         if _is_toc_block(node, toc_nodes):
             boundary = True
             break
@@ -253,14 +260,24 @@ def _retained_qualification_unit_chapter(nodes, toc_nodes):
                 boundary = True
                 break
             continue
-        if node.tag != qn("p") or any(child.tag in PROTECTED or child.tag in {
-            qn("drawing"), qn("pict"), qn("txbxContent")
-        } for child in node.iter()):
+        if node.tag != qn("p"):
             return None
         value = _words(paragraph_text(node))
         if not value:
             return None
+        chapter_position = next((i for i, (_, text) in enumerate(lines)
+                                 if CHAPTER_NUMBER_LINE.fullmatch(text)), None)
+        if (chapter_position is not None and len(lines) > chapter_position + 1
+                and (node.find(qn("pPr") + "/" + qn("pageBreakBefore")) is not None
+                     or _academic(node, value))):
+            boundary = True
+            break
+        if any(child.tag in PROTECTED or child.tag in {
+            qn("drawing"), qn("pict"), qn("txbxContent")
+        } for child in node.iter()):
+            return None
         lines.append((node, value))
+        last_index = index
         if len(lines) > 13:
             return None
         if _page_break(node) or _section_break(node):
@@ -308,39 +325,8 @@ def _retained_qualification_unit_chapter(nodes, toc_nodes):
         "chapter_number": chapter[2],
         "chapter_title": chapter_title,
     }
-    return DetailsPage("formatted", "qualification_unit_chapter", fields,
-                       tuple(node for node, _ in lines))
-
-
-def style_retained_details_page(details):
-    """Style recognised metadata without changing any of its text or breaks."""
-    for index, paragraph in enumerate(details.nodes):
-        ppr = paragraph.find(qn("pPr"))
-        if ppr is None:
-            ppr = ET.Element(qn("pPr"))
-            paragraph.insert(0, ppr)
-        style = ppr.find(qn("pStyle"))
-        if style is None:
-            style = ET.Element(qn("pStyle"))
-            ppr.insert(0, style)
-        style.set(qn("val"), "Normal")
-        alignment = ppr.find(qn("jc"))
-        if alignment is None:
-            alignment = ET.SubElement(ppr, qn("jc"))
-        alignment.set(qn("val"), "center")
-        if index < len(details.nodes) - 1 and ppr.find(qn("keepNext")) is None:
-            ET.SubElement(ppr, qn("keepNext")).set(qn("val"), "1")
-        if ppr.find(qn("keepLines")) is None:
-            ET.SubElement(ppr, qn("keepLines")).set(qn("val"), "1")
-        for run in paragraph.iter(qn("r")):
-            rpr = run.find(qn("rPr"))
-            if rpr is None:
-                rpr = ET.Element(qn("rPr"))
-                run.insert(0, rpr)
-            bold = rpr.find(qn("b"))
-            if bold is None:
-                bold = ET.SubElement(rpr, qn("b"))
-            bold.set(qn("val"), "1")
+    return DetailsPage("identified", "qualification_unit_chapter", fields,
+                       _bookended_prefix(nodes, last_index + 1, toc_nodes))
 
 
 def _redundant_unit_title_after_toc(nodes, toc, fields):

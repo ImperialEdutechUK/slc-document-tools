@@ -22,6 +22,18 @@ CONTENT = [
     ("Working definitions", "Heading2"),
     ("Keep the original academic wording and preserve the required safety sequence.", ""),
 ]
+SPLIT_DETAILS_LINES = [
+    "NCFE CACHE Level 2 Certificate in Understanding Children and",
+    "Young People's Mental Health",
+    "(603/2813/7)",
+    "Unit 04",
+    "Understand the impact of children and young people’s mental",
+    "health concerns",
+    "T/616/8103",
+    "Chapter 01",
+    "Understand the impact mental health concerns can have on",
+    "children and young people",
+]
 
 
 def serialise(doc):
@@ -142,19 +154,8 @@ def test_implicit_details_page_with_centre_aligned_source_metadata(blank_count):
     assert report["unmatched_source_paragraphs"] == 0
 
 
-def test_split_qualification_unit_chapter_details_are_retained_and_bold():
-    lines = [
-        "NCFE CACHE Level 2 Certificate in Understanding Children and",
-        "Young People's Mental Health",
-        "(603/2813/7)",
-        "Unit 04",
-        "Understand the impact of children and young people’s mental",
-        "health concerns",
-        "T/616/8103",
-        "Chapter 01",
-        "Understand the impact mental health concerns can have on",
-        "children and young people",
-    ]
+def test_split_qualification_unit_chapter_details_page_is_removed_entirely():
+    lines = SPLIT_DETAILS_LINES
     source_doc = Document()
     for line in lines:
         source_doc.add_paragraph(line)
@@ -163,17 +164,31 @@ def test_split_qualification_unit_chapter_details_are_retained_and_bold():
 
     output = format_doc(source)
     formatted = Document(BytesIO(output))
-    details = [next(paragraph for paragraph in formatted.paragraphs if paragraph.text == line)
-               for line in lines]
-    assert [paragraph.text for paragraph in details] == lines
-    assert all(paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER for paragraph in details)
-    assert all(all(run.bold for run in paragraph.runs if run.text) for paragraph in details)
-    assert all(paragraph.style.name == "Normal" for paragraph in details)
+    assert not any(paragraph.text in lines for paragraph in formatted.paragraphs)
+    assert body_rows(output) == CONTENT
 
     checked = run_quality(output, source).report
-    assert checked["details_page"]["status"] == "formatted"
+    assert checked["details_page"]["status"] == "removed"
+    assert checked["details_page"]["kind"] == "qualification_unit_chapter"
+    assert checked["details_page"]["removed_elements"] >= len(lines)
     assert checked["unmatched_source_paragraphs"] == 0
-    assert "Details page: Qualification, unit and chapter details page retained and styled." in report_text({"Chapter.docx": checked})
+    assert "Details page: Identified and removed" in report_text({"Chapter.docx": checked})
+
+
+def test_split_details_page_is_removed_from_previously_slc_formatted_document():
+    previous = Document(BytesIO(format_doc(standard_source())))
+    first_heading = next(p for p in previous.paragraphs if p.text == CONTENT[0][0])
+    for line in SPLIT_DETAILS_LINES:
+        first_heading.insert_paragraph_before(line)
+    source = serialise(previous)
+
+    output = format_doc(source)
+    formatted = Document(BytesIO(output))
+    assert not any(paragraph.text in SPLIT_DETAILS_LINES for paragraph in formatted.paragraphs)
+    assert body_rows(output) == CONTENT
+    checked = run_quality(output, source).report
+    assert checked["details_page"]["status"] == "removed"
+    assert checked["details_page"]["kind"] == "slc_cover_and_qualification_unit_chapter"
 
 
 @pytest.mark.parametrize("chapter_bookmark", ["_Toc123", "PersonalBookmark"])
