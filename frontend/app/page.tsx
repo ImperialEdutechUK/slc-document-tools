@@ -1371,8 +1371,8 @@ function GelFormatterPanel() {
   }
 
   return <form onSubmit={submit} className="panel-stack">
-    <section className="hero compact"><div><h1>GEL Formatter</h1><p>Apply the Global Edulink reference typography without changing document wording or structure. Existing South London College footer names become Global Edulink.</p></div></section>
-    <section className="card"><div className="section-heading"><div><h3>Upload Word document or ZIP</h3><p>A4, Garamond body and heading styles, and the reference footer name.</p></div></div>
+    <section className="hero compact"><div><h1>GEL Formatter</h1><p>Apply dark-blue accents and Global Edulink branding while preserving the uploaded document’s body layout and wording.</p></div></section>
+    <section className="card"><div className="section-heading"><div><h3>Upload Word document or ZIP</h3><p>Existing page size, margins, body typography and spacing are retained.</p></div></div>
       <FileField label="Source DOCX or ZIP" accept=".docx,.zip" onChange={files => { setFile(files[0] || null); setJob(null); setPdfJob(null); setError(""); }} help={file?.name || "One DOCX or a ZIP of DOCX files"} />
     </section>
     <section className="card"><div className="section-heading"><div><h3>Cover text</h3><p>Enter all three fields to replace the existing cover title. Leave them blank to keep it. The course name appears first; the unit number and title appear together below it.{batchMode ? " For a ZIP, the same cover text is applied to every formatted DOCX; skipped assignment files are left unchanged." : ""}</p></div></div>

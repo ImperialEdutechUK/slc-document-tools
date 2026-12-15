@@ -31,21 +31,6 @@ def _set_text(node, value):
         node.set(_XML_SPACE, "preserve")
 
 
-def _set_font(style, size=None, color=None, bold=None):
-    style.font.name = "Garamond"
-    if size is not None:
-        style.font.size = Pt(size)
-    if color is not None:
-        style.font.color.rgb = RGBColor(*color)
-    if bold is not None:
-        style.font.bold = bold
-    rpr = style.element.get_or_add_rPr()
-    fonts = rpr.rFonts
-    if fonts is not None:
-        for attr in ("ascii", "hAnsi", "eastAsia", "cs"):
-            fonts.set(qn(f"w:{attr}"), "Garamond")
-
-
 def _replace_footer_name(footer_element):
     """Replace text across adjacent Word runs, retaining all other footer XML."""
     count = 0
@@ -408,57 +393,12 @@ def format_gel_document(payload: bytes, course_name: str = "", unit_number: str 
     original_noncover_text = (_body_text_except_paragraph(document, cover_box._p)
                               if cover_box is not None else None)
 
-    # These values are taken from the supplied formatted reference.
-    for section in document.sections:
-        section.page_width = Inches(8.27)
-        section.page_height = Inches(11.69)
-        section.top_margin = Inches(1)
-        section.bottom_margin = Inches(1)
-        section.left_margin = Inches(1)
-        section.right_margin = Inches(1)
-    styles = document.styles
-    normal = styles["Normal"]
-    _set_font(normal, 12, (0, 0, 0))
-    normal.paragraph_format.space_after = Pt(12)
-    normal.paragraph_format.line_spacing = 1.15
-    normal.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-
-    for name, size, color in (
-        ("Heading 1", 18, (0, 0, 0)),
-        ("Heading 2", 16, (0, 0, 0)),
-        ("Heading 3", 12, (0, 0, 0)),
-        ("TOC Heading", 16, (0, 0, 0)),
-    ):
-        if name in styles:
-            _set_font(styles[name], size, color, name != "TOC Heading")
-            if name.startswith("Heading "):
-                styles[name].paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    if "Heading 1" in styles:
-        styles["Heading 1"].paragraph_format.space_after = Pt(0)
-    if "Heading 2" in styles:
-        styles["Heading 2"].paragraph_format.space_before = Pt(2)
-        styles["Heading 2"].paragraph_format.space_after = Pt(18)
-
-    # Preserve direct emphasis/sizing and all paragraph text. Only the family
-    # is normalised, so the PDF converter can render the reference font.
-    for style in styles:
-        if style.type in (1, 2) and style.name not in ("Header", "Footer"):
-            _set_font(style)
+    # The upload is already SLC-formatted. Changing its page geometry or
+    # paragraph/font styles here reflows Summary, References and tables.
+    # Preserve those settings and only retint the requested accents.
     for paragraph in document.paragraphs:
         if paragraph.style.name in ("Heading 1", "TOC Heading"):
             _add_side_rule(paragraph)
-        for run in paragraph.runs:
-            if run.font.name:
-                run.font.name = "Garamond"
-            if paragraph.style.name.startswith("Heading ") and run.text:
-                run.font.color.rgb = RGBColor(0, 0, 0)
-    for table in document.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for paragraph in cell.paragraphs:
-                    for run in paragraph.runs:
-                        if run.font.name:
-                            run.font.name = "Garamond"
 
     cover_restyled = _restyle_cover(document, course_name, unit_number, unit_title)
     if cover_text_requested and not cover_restyled:

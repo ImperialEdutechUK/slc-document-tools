@@ -7,6 +7,7 @@ from zipfile import ZipFile
 from docx import Document
 from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.shared import Inches, Pt
 from PIL import Image
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -28,6 +29,11 @@ def _bytes(document):
 
 def test_gel_formatter_preserves_body_and_replaces_only_footer_name():
     source = Document()
+    source.styles["Normal"].font.name = "Georgia"
+    source.styles["Normal"].font.size = Pt(11)
+    source.styles["Normal"].paragraph_format.space_after = Pt(5)
+    source.styles["Heading 1"].font.size = Pt(15)
+    source.sections[0].top_margin = Inches(1.4)
     source.add_heading("Original heading", level=1)
     source.add_paragraph("Original body wording.")
     source.add_table(rows=1, cols=1).cell(0, 0).text = "Original table text."
@@ -43,8 +49,12 @@ def test_gel_formatter_preserves_body_and_replaces_only_footer_name():
     assert result.tables[0].cell(0, 0).text == "Original table text."
     assert result.sections[0].footer.paragraphs[0].text == "© Global Edulink | Page 1"
     assert details["footer_replacements"] == 1
-    assert result.styles["Normal"].font.name == "Garamond"
-    assert result.styles["Normal"].font.size.pt == 12
+    assert result.styles["Normal"].font.name == "Georgia"
+    assert result.styles["Normal"].font.size.pt == 11
+    assert result.styles["Normal"].paragraph_format.space_after.pt == 5
+    assert result.styles["Heading 1"].font.size.pt == 15
+    assert result.sections[0].top_margin == source.sections[0].top_margin
+    assert result.paragraphs[0]._p.xpath(".//w:pBdr/w:left")[0].get(qn("w:color")) == "1F4E79"
 
 
 def test_gel_formatter_does_not_add_a_footer_when_none_exists():
