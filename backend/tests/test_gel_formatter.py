@@ -2,6 +2,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -13,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.services.gel_formatter import GelFormatterError, format_gel_document
+from app.services.gel_batch_formatter import format_gel_zip
 from app.formatter.engine import process
 from app.database import Base, get_db
 from app.main import app, storage
@@ -135,6 +137,31 @@ def test_gel_formatter_requires_complete_cover_text():
         raise AssertionError("Partial cover text should not be accepted")
 
 
+def test_gel_zip_formats_chapters_and_preserves_skipped_documents():
+    source = Document()
+    source.add_heading("Lesson heading", level=1)
+    source.add_paragraph("Keep this lesson wording.")
+    slc = process(_bytes(source), None, "jpg", "Award", "Old course", "Chapter 3", [])[0]
+    assignment = _bytes(Document())
+    archive = BytesIO()
+    with ZipFile(archive, "w") as output:
+        output.writestr("formatted/Chapter 3_SLC_formatted.docx", slc)
+        output.writestr("skipped/Assignment Brief.docx", assignment)
+        output.writestr("notes.txt", b"Keep this file.")
+
+    payload, details = format_gel_zip(archive.getvalue(), "New course", "03", "Unit title")
+    with ZipFile(BytesIO(payload)) as output:
+        assert output.read("skipped/Assignment Brief.docx") == assignment
+        assert output.read("notes.txt") == b"Keep this file."
+        chapter = Document(BytesIO(output.read(details["formatted_files"][0])))
+    assert details["formatted"] == 1
+    assert details["skipped"] == 1
+    assert details["failed"] == 0
+    assert [node.text for node in chapter.paragraphs[1]._p.xpath(".//w:txbxContent")[0].iter(qn("w:t"))
+            if node.text][:2] == ["New course", "Unit 03: Unit title"]
+    assert "Keep this lesson wording." in [paragraph.text for paragraph in chapter.paragraphs]
+
+
 def test_gel_formatter_route_is_registered_in_new_backend_build():
     assert any(
         route.path == "/api/v1/gel-formatter/format" and "POST" in route.methods
@@ -177,6 +204,48 @@ def test_gel_upload_and_pdf_export_api():
             assert pdf.status_code == 200, pdf.text
             assert pdf.json()["output_filename"] == "lesson_GEL_formatted.pdf"
             assert convert.call_args.kwargs["preserve_pages"] is True
+            client.close()
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        engine.dispose()
+
+
+def test_gel_zip_upload_exports_pdf_zip_without_skipped_assignment():
+    engine = create_engine("sqlite+pysqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    def db():
+        with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = db
+    try:
+        with TemporaryDirectory() as tmp, patch.object(storage, "local_dir", Path(tmp)), patch.object(storage, "s3", None):
+            client = TestClient(app)
+            source = Document()
+            source.add_paragraph("Keep the chapter text.")
+            archive = BytesIO()
+            with ZipFile(archive, "w") as output:
+                output.writestr("formatted/chapter.docx", _bytes(source))
+                output.writestr("skipped/Assignment Brief.docx", _bytes(Document()))
+            upload = client.post(
+                "/api/v1/gel-formatter/format",
+                files={"document": ("course.zip", archive.getvalue(), "application/zip")},
+            )
+            assert upload.status_code == 200, upload.text
+            job = upload.json()
+            assert job["details"]["formatted"] == 1
+            assert job["output_filename"] == "course_GEL_formatted.zip"
+            with patch("app.main.convert_word_files", return_value=("chapter.pdf", b"%PDF-1.4 test", "application/pdf", {})) as convert:
+                pdf = client.post(f"/api/v1/jobs/{job['id']}/convert-to-pdf")
+            assert pdf.status_code == 200, pdf.text
+            assert convert.call_args.kwargs["preserve_pages"] is True
+            assert len(convert.call_args.args[0]) == 1
+            pdf_job = pdf.json()
+            assert pdf_job["output_filename"].endswith("_PDFs.zip")
+            with ZipFile(BytesIO(client.get(pdf_job["download_url"]).content)) as result:
+                assert result.namelist() == ["chapter.pdf"]
             client.close()
     finally:
         app.dependency_overrides.pop(get_db, None)

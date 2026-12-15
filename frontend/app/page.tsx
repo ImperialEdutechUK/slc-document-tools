@@ -1326,6 +1326,7 @@ function CourseImagesPanel() {
 
 function GelFormatterPanel() {
   const [file, setFile] = useState<File | null>(null);
+  const batchMode = file?.name.toLowerCase().endsWith(".zip") ?? false;
   const [courseName, setCourseName] = useState("");
   const [unitNumber, setUnitNumber] = useState("");
   const [unitTitle, setUnitTitle] = useState("");
@@ -1371,10 +1372,10 @@ function GelFormatterPanel() {
 
   return <form onSubmit={submit} className="panel-stack">
     <section className="hero compact"><div><h1>GEL Formatter</h1><p>Apply the Global Edulink reference typography without changing document wording or structure. Existing South London College footer names become Global Edulink.</p></div></section>
-    <section className="card"><div className="section-heading"><div><h3>Upload Word document</h3><p>A4, Garamond body and heading styles, and the reference footer name.</p></div></div>
-      <FileField label="Source DOCX" accept=".docx" onChange={files => { setFile(files[0] || null); setJob(null); setPdfJob(null); setError(""); }} help={file?.name || "DOCX files supported"} />
+    <section className="card"><div className="section-heading"><div><h3>Upload Word document or ZIP</h3><p>A4, Garamond body and heading styles, and the reference footer name.</p></div></div>
+      <FileField label="Source DOCX or ZIP" accept=".docx,.zip" onChange={files => { setFile(files[0] || null); setJob(null); setPdfJob(null); setError(""); }} help={file?.name || "One DOCX or a ZIP of DOCX files"} />
     </section>
-    <section className="card"><div className="section-heading"><div><h3>Cover text</h3><p>Enter all three fields to replace the existing cover title. Leave them blank to keep it. The course name appears first; the unit number and title appear together below it.</p></div></div>
+    <section className="card"><div className="section-heading"><div><h3>Cover text</h3><p>Enter all three fields to replace the existing cover title. Leave them blank to keep it. The course name appears first; the unit number and title appear together below it.{batchMode ? " For a ZIP, the same cover text is applied to every formatted DOCX; skipped assignment files are left unchanged." : ""}</p></div></div>
       <label className="input-label">Course name<input value={courseName} onChange={event => { setCourseName(event.target.value); setJob(null); setPdfJob(null); }} placeholder="Level 3 Award in Strategies for Supporting Children and Families with SEND" /></label>
       <div className="two-column">
         <label className="input-label">Unit number<input value={unitNumber} onChange={event => { setUnitNumber(event.target.value); setJob(null); setPdfJob(null); }} placeholder="01" /></label>
@@ -1382,12 +1383,13 @@ function GelFormatterPanel() {
       </div>
     </section>
     {error && <div className="error-box" role="alert">{error}</div>}
-    <button className="button primary large" type="submit" disabled={!file || busy || (!!(courseName.trim() || unitNumber.trim() || unitTitle.trim()) && !(courseName.trim() && unitNumber.trim() && unitTitle.trim()))}>{busy ? "Formatting…" : "Format Word document"}</button>
-    {job && <><JobResult job={job} title="GEL-formatted Word document ready" downloadLabel="Download Word document" showValidationReport={false} />
-      <section className="card compact-card"><p>{job.details?.footer_replacements ?? 0} footer name replacement(s). Other document text is unchanged.</p>
-        <button className="button secondary" type="button" onClick={createPdf} disabled={pdfBusy}>{pdfBusy ? "Exporting PDF…" : "Export PDF"}</button>
+    <button className="button primary large" type="submit" disabled={!file || busy || (!!(courseName.trim() || unitNumber.trim() || unitTitle.trim()) && !(courseName.trim() && unitNumber.trim() && unitTitle.trim()))}>{busy ? "Formatting…" : batchMode ? "Format Word ZIP" : "Format Word document"}</button>
+    {job && <><JobResult job={job} title={batchMode ? "GEL-formatted Word ZIP ready" : "GEL-formatted Word document ready"} downloadLabel={batchMode ? "Download Word ZIP" : "Download Word document"} showValidationReport={false} />
+      <section className="card compact-card"><p>{batchMode ? `${job.details?.formatted ?? 0} document(s) formatted; ${job.details?.skipped ?? 0} skipped; ${job.details?.failed ?? 0} failed. ` : ""}{job.details?.footer_replacements ?? 0} footer name replacement(s). Other document text is unchanged.</p>
+        {batchMode && Array.isArray(job.details?.failures) && job.details.failures.length > 0 && <div className="qa-notice" role="alert"><strong>Documents not formatted</strong><ul>{job.details.failures.map((failure: { filename: string; reason: string }, index: number) => <li key={index}>{failure.filename}: {failure.reason}</li>)}</ul></div>}
+        <button className="button secondary" type="button" onClick={createPdf} disabled={pdfBusy}>{pdfBusy ? "Exporting PDF…" : batchMode ? "Export PDF ZIP" : "Export PDF"}</button>
       </section></>}
-    {pdfJob && <JobResult job={pdfJob} title="GEL-formatted PDF ready" downloadLabel="Download PDF" showValidationReport={false} />}
+    {pdfJob && <JobResult job={pdfJob} title={batchMode ? "GEL-formatted PDF ZIP ready" : "GEL-formatted PDF ready"} downloadLabel={batchMode ? "Download PDF ZIP" : "Download PDF"} showValidationReport={false} />}
   </form>;
 }
 

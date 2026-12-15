@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from io import BytesIO
 import json
 import logging
 import mimetypes
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
+from zipfile import ZipFile, ZIP_DEFLATED
 
 from dotenv import load_dotenv
 
@@ -52,12 +54,13 @@ from .schemas import FormatterQualityRequest, BatchChapterEditRequest
 from .services.storage import StorageError, StorageNotFoundError, storage
 from .services.word_to_pdf import WordToPdfError, convert_word_files
 from .services.gel_formatter import GelFormatterError, format_gel_document
+from .services.gel_batch_formatter import format_gel_zip
 from .services.course_images import CourseImagesError, build_course_image_package
 from .services.course_image_review import (make_image_preview, continue_image_preview, finish_image_preview, preview_jpeg, replace_with_free_image)
 
 APP_NAME = "SLC Document Tools API"
 API_PREFIX = "/api/v1"
-BUILD_VERSION = "2026.12.15-v36-source-table-styles"
+BUILD_VERSION = "2026.12.15-v37-gel-zip"
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title=APP_NAME, version="0.7.0")
@@ -690,16 +693,20 @@ async def gel_format_document(
     unit_number: Annotated[str, Form()] = "",
     unit_title: Annotated[str, Form()] = "",
 ) -> JobResponse:
-    if Path(document.filename or "").suffix.lower() != ".docx":
-        raise HTTPException(status_code=400, detail="Upload a DOCX document.")
-    job = _new_job(db, "gel_format", document.filename)
+    suffix = Path(document.filename or "").suffix.lower()
+    if suffix not in {".docx", ".zip"}:
+        raise HTTPException(status_code=400, detail="Upload a DOCX document or ZIP of DOCX documents.")
+    batch = suffix == ".zip"
+    job = _new_job(db, "gel_format_batch" if batch else "gel_format", document.filename)
     try:
         payload, details = await run_in_threadpool(
-            format_gel_document, await document.read(), course_name, unit_number, unit_title
+            format_gel_zip if batch else format_gel_document,
+            await document.read(), course_name, unit_number, unit_title,
         )
-        output_filename = f"{_safe_stem(document.filename)}_GEL_formatted.docx"
+        output_filename = f"{_safe_stem(document.filename)}_GEL_formatted.{suffix.lstrip('.')}"
         output_key = f"jobs/{job.id}/{output_filename}"
-        storage.put_bytes(output_key, payload, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        content_type = "application/zip" if batch else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        storage.put_bytes(output_key, payload, content_type)
         details["build"] = BUILD_VERSION
         return _job_response(_complete_job(db, job, output_filename=output_filename, output_key=output_key, details=details))
     except GelFormatterError as exc:
@@ -1081,16 +1088,35 @@ def convert_formatted_job_to_pdf(job_id: str, db: Session = Depends(get_db)) -> 
     source_job = db.get(Job, job_id)
     if not source_job or not source_job.output_key or not source_job.output_filename:
         raise HTTPException(status_code=404, detail="Formatted document not found.")
-    if Path(source_job.output_filename).suffix.lower() != ".docx":
-        raise HTTPException(status_code=400, detail="PDF conversion is available for formatted DOCX files only.")
+    suffix = Path(source_job.output_filename).suffix.lower()
+    gel_batch = source_job.job_type == "gel_format_batch" and suffix == ".zip"
+    if suffix != ".docx" and not gel_batch:
+        raise HTTPException(status_code=400, detail="PDF conversion is available for formatted DOCX files or GEL ZIP batches only.")
 
     conversion_job = _new_job(db, "formatted_word_to_pdf", source_job.output_filename)
     try:
         source_payload = storage.get_bytes(source_job.output_key)
+        if gel_batch:
+            source_details = json.loads(source_job.meta_json) if source_job.meta_json else {}
+            with ZipFile(BytesIO(source_payload)) as archive:
+                file_items = [(Path(name).name, archive.read(name))
+                              for name in source_details.get("formatted_files", [])]
+            if not file_items:
+                raise WordToPdfError("No GEL-formatted documents are available for PDF export.")
+        else:
+            file_items = [(source_job.output_filename, source_payload)]
         output_filename, pdf_payload, content_type, details = convert_word_files(
-            [(source_job.output_filename, source_payload)],
-            preserve_pages=source_job.job_type == "gel_format",
+            file_items,
+            preserve_pages=source_job.job_type in {"gel_format", "gel_format_batch"},
         )
+        if gel_batch:
+            if content_type == "application/pdf":
+                buffer = BytesIO()
+                with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+                    archive.writestr(output_filename, pdf_payload)
+                pdf_payload = buffer.getvalue()
+            output_filename = f"{_safe_stem(source_job.output_filename)}_PDFs.zip"
+            content_type = "application/zip"
         details["build"] = BUILD_VERSION
         details["source_format_job_id"] = source_job.id
 
