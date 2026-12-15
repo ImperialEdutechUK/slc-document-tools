@@ -226,6 +226,104 @@ class PdfEditingTests(unittest.TestCase):
         self.assertIn("New Course Name", text)
         self.assertEqual(report[0]["matches"], 1)
 
+    def test_cover_replacement_keeps_original_sizes_and_uses_garamond(self):
+        document = fitz.open()
+        page = document.new_page(width=595, height=842)
+        for y, size in ((400, 20), (500, 20), (600, 16)):
+            page.insert_text((53, y), "test", fontsize=size, fontname="hebo")
+        source = document.tobytes()
+        document.close()
+
+        result, report = replace_pdf_text(source, [("test", "level 0000")])
+        updated = fitz.open(stream=result, filetype="pdf")
+        try:
+            spans = [span for block in updated[0].get_text("dict")["blocks"]
+                     if "lines" in block for line in block["lines"]
+                     for span in line["spans"] if span["text"] == "level 0000"]
+            self.assertEqual([round(span["size"]) for span in spans], [20, 20, 16])
+            self.assertTrue(all("Garamond" in span["font"] for span in spans))
+        finally:
+            updated.close()
+        self.assertEqual(report[0]["matches"], 3)
+
+    def test_cover_replacement_does_not_shrink_text_that_cannot_fit(self):
+        with self.assertRaisesRegex(PdfEditingError, "too long at the original font size"):
+            replace_pdf_text(make_text_pdf("test"), [("test", "A very long cover title " * 20)])
+
+    def test_footer_course_name_replacement_preserves_body_and_outer_footer(self):
+        document = fitz.open()
+        for _ in range(2):
+            page = document.new_page(width=595, height=842)
+            page.insert_text((72, 120), "South London College Ltd", fontsize=12)
+            page.insert_text((72, 795), "South London College Ltd", fontsize=8)
+            page.insert_text((255, 795), "South London College Ltd", fontsize=8)
+            page.insert_text((455, 795), "South London College Ltd", fontsize=8)
+        source = document.tobytes()
+        document.close()
+
+        result, details = replace_pdf_cover_and_text(
+            source, footer_replacement=("South London College Ltd", "New Centre Ltd")
+        )
+        updated = fitz.open(stream=result, filetype="pdf")
+        try:
+            for page in updated:
+                assert page.search_for("South London College Ltd", clip=fitz.Rect(0, 0, 595, 300))
+                assert page.search_for("South London College Ltd", clip=fitz.Rect(0, 700, 170, 842))
+                assert page.search_for("South London College Ltd", clip=fitz.Rect(440, 700, 595, 842))
+                assert not page.search_for("South London College Ltd", clip=fitz.Rect(200, 700, 395, 842))
+                assert page.search_for("New Centre Ltd", clip=fitz.Rect(200, 700, 395, 842))
+        finally:
+            updated.close()
+        self.assertEqual(details["footer_matches"], 2)
+        self.assertEqual(details["text_matches"], 0)
+
+    def test_footer_course_name_must_be_found_in_centre(self):
+        with self.assertRaisesRegex(PdfEditingError, "footer course name was not found"):
+            replace_pdf_cover_and_text(
+                make_text_pdf(), footer_replacement=("Missing footer", "New Centre")
+            )
+
+    def test_short_footer_course_name_can_be_replaced_with_longer_name(self):
+        document = fitz.open()
+        page = document.new_page(width=595, height=842)
+        page.insert_text((285, 795), "Test", fontsize=8)
+        source = document.tobytes()
+        document.close()
+
+        result, details = replace_pdf_cover_and_text(
+            source, footer_replacement=("Test", "Updated Training Course")
+        )
+        updated = fitz.open(stream=result, filetype="pdf")
+        try:
+            assert updated[0].search_for("Updated Training Course")
+            assert not updated[0].search_for("Test")
+        finally:
+            updated.close()
+        self.assertEqual(details["footer_matches"], 1)
+
+    def test_cover_and_footer_can_replace_the_same_old_text_independently(self):
+        document = fitz.open()
+        page = document.new_page(width=595, height=842)
+        page.insert_text((72, 120), "test", fontsize=18)
+        page.insert_text((285, 795), "test", fontsize=8)
+        source = document.tobytes()
+        document.close()
+
+        result, details = replace_pdf_cover_and_text(
+            source,
+            replacements=[("test", "cover")],
+            footer_replacement=("test", "level 9"),
+        )
+        updated = fitz.open(stream=result, filetype="pdf")
+        try:
+            assert updated[0].search_for("cover", clip=fitz.Rect(0, 0, 595, 300))
+            assert updated[0].search_for("level 9", clip=fitz.Rect(200, 700, 395, 842))
+            assert not updated[0].search_for("test")
+        finally:
+            updated.close()
+        self.assertEqual(details["text_matches"], 1)
+        self.assertEqual(details["footer_matches"], 1)
+
     def test_combined_cover_and_text_requires_an_action(self):
         with self.assertRaises(PdfEditingError):
             replace_pdf_cover_and_text(make_text_pdf())

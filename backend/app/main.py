@@ -51,21 +51,22 @@ from .services.formatter_quality import fingerprint
 from .schemas import FormatterQualityRequest, BatchChapterEditRequest
 from .services.storage import StorageError, StorageNotFoundError, storage
 from .services.word_to_pdf import WordToPdfError, convert_word_files
+from .services.gel_formatter import GelFormatterError, format_gel_document
 from .services.course_images import CourseImagesError, build_course_image_package
 from .services.course_image_review import (make_image_preview, continue_image_preview, finish_image_preview, preview_jpeg, replace_with_free_image)
 
 APP_NAME = "SLC Document Tools API"
 API_PREFIX = "/api/v1"
-BUILD_VERSION = "2026.12.04-v31-formatter-quality"
+BUILD_VERSION = "2026.12.15-v36-source-table-styles"
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title=APP_NAME, version="0.7.0")
 
-origins = [
-    item.strip()
-    for item in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
-    if item.strip()
-]
+configured_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:3000,http://127.0.0.1:3000",
+)
+origins = [item.strip() for item in configured_origins.split(",") if item.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -681,6 +682,38 @@ async def prepare_course_images(
         ) from exc
 
 
+@app.post(f"{API_PREFIX}/gel-formatter/format", response_model=JobResponse)
+async def gel_format_document(
+    document: Annotated[UploadFile, File(...)],
+    db: Session = Depends(get_db),
+    course_name: Annotated[str, Form()] = "",
+    unit_number: Annotated[str, Form()] = "",
+    unit_title: Annotated[str, Form()] = "",
+) -> JobResponse:
+    if Path(document.filename or "").suffix.lower() != ".docx":
+        raise HTTPException(status_code=400, detail="Upload a DOCX document.")
+    job = _new_job(db, "gel_format", document.filename)
+    try:
+        payload, details = await run_in_threadpool(
+            format_gel_document, await document.read(), course_name, unit_number, unit_title
+        )
+        output_filename = f"{_safe_stem(document.filename)}_GEL_formatted.docx"
+        output_key = f"jobs/{job.id}/{output_filename}"
+        storage.put_bytes(output_key, payload, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        details["build"] = BUILD_VERSION
+        return _job_response(_complete_job(db, job, output_filename=output_filename, output_key=output_key, details=details))
+    except GelFormatterError as exc:
+        _fail_job(db, job, exc)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except StorageError as exc:
+        _fail_job(db, job, exc)
+        raise _storage_http_error(exc) from exc
+    except Exception as exc:
+        logger.exception("GEL formatting failed for job %s", job.id)
+        _fail_job(db, job, exc)
+        raise HTTPException(status_code=500, detail="GEL formatting failed.") from exc
+
+
 @app.post(f"{API_PREFIX}/word-to-pdf", response_model=JobResponse)
 async def word_to_pdf(
     files: Annotated[list[UploadFile], File(...)],
@@ -692,7 +725,7 @@ async def word_to_pdf(
     job = _new_job(db, "word_to_pdf", original_name)
     try:
         items = [(item.filename or "document.docx", await item.read()) for item in files]
-        output_filename, payload, content_type, details = convert_word_files(items, preserve_pages=True)
+        output_filename, payload, content_type, details = convert_word_files(items, preserve_pages=True, require_garamond=False)
         details["build"] = BUILD_VERSION
         output_key = f"jobs/{job.id}/{output_filename}"
         storage.put_bytes(output_key, payload, content_type)
@@ -1055,7 +1088,8 @@ def convert_formatted_job_to_pdf(job_id: str, db: Session = Depends(get_db)) -> 
     try:
         source_payload = storage.get_bytes(source_job.output_key)
         output_filename, pdf_payload, content_type, details = convert_word_files(
-            [(source_job.output_filename, source_payload)]
+            [(source_job.output_filename, source_payload)],
+            preserve_pages=source_job.job_type == "gel_format",
         )
         details["build"] = BUILD_VERSION
         details["source_format_job_id"] = source_job.id
@@ -1196,6 +1230,8 @@ async def pdf_replace_cover(
 async def pdf_replace_cover_text(
     file: Annotated[UploadFile, File(...)],
     replacements: Annotated[str, Form()] = "[]",
+    footer_find: Annotated[str, Form()] = "",
+    footer_replace: Annotated[str, Form()] = "",
     cover: Annotated[UploadFile | None, File()] = None,
     db: Session = Depends(get_db),
 ) -> JobResponse:
@@ -1238,6 +1274,7 @@ async def pdf_replace_cover_text(
             cover_bytes=cover_payload,
             cover_filename=cover.filename if cover is not None else None,
             replacements=parsed_replacements,
+            footer_replacement=(footer_find, footer_replace) if footer_find.strip() or footer_replace else None,
         )
         details["build"] = BUILD_VERSION
 

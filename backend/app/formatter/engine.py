@@ -14,11 +14,14 @@ from docx import Document
 
 from .details_page import clear_leading_page_break, detect_details_page
 from .heading_detection import SourceStyles, extract_source_toc, plan_headings
-from .heading_styles import apply_heading_style
-from .source_numbering import transplant_source_numbering
+from .heading_styles import apply_heading_style, demote_heading_style
+from .source_numbering import transplant_source_numbering, convert_manual_numbered_lists
 from .document_structure import (
     apply_clean_pagination,
     collapse_excess_blank_paragraphs,
+    remove_repeated_adjacent_headings,
+    trim_excess_body_spacing,
+    fit_tables_to_page,
     collect_toc_entries_and_bookmark_headings,
     force_headings_to_new_pages,
     make_toc_elements,
@@ -59,6 +62,7 @@ DEFAULT_FOOTER_ODD_FILE = "slc_footer_odd.xml"
 
 def wt(tag):
     return "{" + WNS + "}" + tag
+
 
 def rt(tag):
     return "{" + PRNS + "}" + tag
@@ -192,6 +196,35 @@ def ensure_bullet_numbering(numbering_path):
     restore_xml_namespaces(root, namespaces)
     tree.write(numbering_path, xml_declaration=True, encoding="UTF-8")
 
+def preserve_source_styles(source_root, styles_path):
+    """Keep source-only styles referenced by imported body content.
+
+    The branded template owns shared styles, but replacing styles.xml outright
+    leaves source table paragraphs pointing at missing style IDs. LibreOffice
+    then lays their text outside the table during PDF conversion.
+    """
+    if source_root is None or not os.path.exists(styles_path):
+        return 0
+
+    namespaces = collect_xml_namespaces(styles_path)
+    tree = ET.parse(styles_path)
+    root = tree.getroot()
+    existing = {style.get(wt("styleId")) for style in root.findall(wt("style"))}
+    added = 0
+    for style in source_root.findall(wt("style")):
+        style_id = style.get(wt("styleId"))
+        if not style_id or style_id in existing:
+            continue
+        root.append(copy.deepcopy(style))
+        existing.add(style_id)
+        added += 1
+
+    if added:
+        restore_xml_namespaces(root, namespaces)
+        tree.write(styles_path, xml_declaration=True, encoding="UTF-8")
+    return added
+
+
 def apply_style_tweaks(styles_path):
     if not os.path.exists(styles_path):
         return
@@ -200,7 +233,7 @@ def apply_style_tweaks(styles_path):
     tree = ET.parse(styles_path)
     root = tree.getroot()
     garamond = "Garamond"
-    blue = "2E74B5"
+    black = "000000"
 
     dd_rFonts = root.find(".//" + wt("docDefaults") + "//" + wt("rFonts"))
     if dd_rFonts is not None:
@@ -226,7 +259,11 @@ def apply_style_tweaks(styles_path):
             col = rPr.find(wt("color"))
             if col is None:
                 col = ET.SubElement(rPr, wt("color"))
-            col.set(wt("val"), blue)
+            col.set(wt("val"), black)
+            bold = rPr.find(wt("b"))
+            if bold is None:
+                bold = ET.SubElement(rPr, wt("b"))
+            bold.set(wt("val"), "1")
 
     restore_xml_namespaces(root, namespaces)
     tree.write(styles_path, xml_declaration=True, encoding="UTF-8")
@@ -293,6 +330,18 @@ def update_cover_text(cover_para, awarding_body, course_name, chapter):
             for j, tel in enumerate(t_els):
                 tel.text = fields[i] if j == 0 else ""
                 tel.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            if i == 2:
+                # The chapter number/title is 18 pt on both Word cover layers.
+                for run in para.iter(wt("r")):
+                    r_pr = run.find(wt("rPr"))
+                    if r_pr is None:
+                        r_pr = ET.Element(wt("rPr"))
+                        run.insert(0, r_pr)
+                    for size_tag in ("sz", "szCs"):
+                        size = r_pr.find(wt(size_tag))
+                        if size is None:
+                            size = ET.SubElement(r_pr, wt(size_tag))
+                        size.set(wt("val"), "36")
         seen += 1
         if seen >= 2:
             break
@@ -415,6 +464,21 @@ def add_bullets_to_references(out_body):
 
         strip_manual_number_prefix(para)
         pPr = ensure_pPr(para)
+
+        spacing = pPr.find(wt("spacing"))
+        if spacing is None:
+            spacing = ET.Element(wt("spacing"))
+            alignment = pPr.find(wt("jc"))
+            if alignment is not None:
+                pPr.insert(list(pPr).index(alignment), spacing)
+            else:
+                pPr.append(spacing)
+        spacing.set(wt("before"), "0")
+        spacing.set(wt("after"), "120")
+        alignment = pPr.find(wt("jc"))
+        if alignment is None:
+            alignment = ET.SubElement(pPr, wt("jc"))
+        alignment.set(wt("val"), "left")
 
         pStyle = pPr.find(wt("pStyle"))
         if pStyle is None:
@@ -792,8 +856,9 @@ def process(
             ET.parse(source_numbering_path).getroot() if source_numbering_path.exists() else None
         )
 
+        source_styles_root = ET.parse(source_styles_path).getroot() if source_styles_path.exists() else None
         source_styles = SourceStyles(
-            ET.parse(source_styles_path).getroot() if source_styles_path.exists() else None,
+            source_styles_root,
             source_numbering,
         )
 
@@ -804,6 +869,10 @@ def process(
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
         log.append("✔ Template styles, fonts and settings applied")
+
+        preserved_styles = preserve_source_styles(source_styles_root, os.path.join(out, "word", "styles.xml"))
+        if preserved_styles:
+            log.append(f"✔ Preserved {preserved_styles} source-only style(s) for imported content")
 
         settings_path = os.path.join(out, "word", "settings.xml")
         ensure_odd_even_setting(settings_path)
@@ -821,7 +890,7 @@ def process(
         with open(os.path.join(word_out, footer_even_file), "w", encoding="utf-8") as f:
             f.write(make_footer_xml(course_name, page_on_right=True))    # even -> right
 
-        log.append("✔ Footer set: odd pages left, even pages right")
+        log.append("✔ SLC footer prepared for sections without a source footer")
 
         ct_path = os.path.join(out, "[Content_Types].xml")
         ET.register_namespace("", CT_NS)
@@ -968,9 +1037,14 @@ def process(
             log.append(
                 f"✔ Removed {removed_toc} existing TOC paragraph(s) before regeneration"
             )
+        clear_leading_page_break(out_body, set())
 
         for paragraph, level in heading_plan.levels.items():
             apply_heading_style(paragraph, level, preserve_numbering=True)
+        if source_toc.entries:
+            for paragraph in out_body.iter(wt("p")):
+                if paragraph not in heading_plan.levels and source_styles.heading_level(paragraph):
+                    demote_heading_style(paragraph)
         headings_fixed = len(heading_plan.levels)
         if source_toc.entries:
             log.append(
@@ -988,12 +1062,24 @@ def process(
                 "that were pushing extra near-empty pages into the output"
             )
 
+        repeated_headings = remove_repeated_adjacent_headings(out_body)
+        if repeated_headings:
+            log.append(f"✔ Removed {repeated_headings} immediately repeated heading(s)")
+
+        spacing_trimmed = trim_excess_body_spacing(out_body)
+        if spacing_trimmed:
+            log.append(f"✔ Trimmed excessive direct spacing on {spacing_trimmed} paragraph(s)")
+
         pagination_fixed = apply_clean_pagination(out_body)
         if pagination_fixed:
             log.append(
                 "✔ Clean pagination controls applied to "
                 f"{pagination_fixed} paragraph(s) so body text stays together where possible"
             )
+
+        tables_fitted = fit_tables_to_page(out_body)
+        if tables_fitted:
+            log.append(f"✔ Normalised width/alignment in {tables_fitted} table(s)")
 
         headings_on_new_pages = force_headings_to_new_pages(
             out_body,
@@ -1068,12 +1154,19 @@ def process(
 
         first_content_section = True
         skipped_cover_section = False
+        replaced_source_footers = 0
 
         for sPr in iter_section_props_in_order(out_body):
             if not skipped_cover_section:
                 skipped_cover_section = True
                 continue
 
+            existing_footers = sPr.findall(wt("footerReference"))
+            if existing_footers:
+                replaced_source_footers += 1
+            # A source chapter's running footer often names another chapter
+            # and may not use the SLC three-zone layout. Every teaching
+            # section must use the generated SLC odd/even footers.
             inject_footer_into_sectPr(sPr, footer_even_rid, footer_odd_rid)
 
             if first_content_section:
@@ -1083,8 +1176,13 @@ def process(
                 set_page_number_start(sPr, None)
 
         log.append("✔ Numbering starts after cover page only")
+        if replaced_source_footers:
+            log.append(f"✔ Replaced source footer with SLC layout in {replaced_source_footers} section(s)")
 
         refs_fixed = add_bullets_to_references(out_body)
+        numbered_fixed = convert_manual_numbered_lists(out_body, source_numbering_path)
+        if numbered_fixed:
+            log.append(f"✔ Converted {numbered_fixed} manually numbered list item(s) to Word numbering")
         if refs_fixed:
             log.append(f"✔ Converted {refs_fixed} references to bullet points")
 

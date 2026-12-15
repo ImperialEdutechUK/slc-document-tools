@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import re
 
 from .heading_detection import paragraph_style, paragraph_text, property_value, title_parts
-from .heading_styles import qn
+from .heading_styles import normalise_heading_text, qn
 
 REL_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
 QUALIFICATION_REF = re.compile(r"\(\s*(\d{3}\s*/\s*\d{4}\s*/\s*\d)\s*\)\s*$")
@@ -15,6 +15,7 @@ QUALIFICATION_NUMBER_LINE = re.compile(
 UNIT_NUMBER_AND_REFERENCE = re.compile(
     r"unit\s+(\d{1,3})\s*\|\s*([A-Z]\s*/\s*\d{3}\s*/\s*\d{4})", re.I,
 )
+UNIT_REFERENCE_LINE = re.compile(r"[A-Z]\s*/\s*\d{3}\s*/\s*\d{4}", re.I)
 CHAPTER_NUMBER_LINE = re.compile(r"chapter\s+(\d{1,3})", re.I)
 AWARDING_BODY = re.compile(
     r"^(NCFE\s+CACHE|NCFE|CACHE|OTHM|QUALIFI|ATHE|Pearson(?:\s+BTEC)?|"
@@ -214,7 +215,15 @@ def detect_details_page(body, toc):
     nodes = list(body)
     cover = _slc_cover(nodes, toc.nodes)
     if cover is None:
-        return _academic_details(nodes, toc)
+        details = _academic_details(nodes, toc)
+        if details.status == "identified" and details.kind == "unit_cover":
+            redundant = _redundant_unit_title_after_toc(nodes, toc, details.fields)
+            if redundant is not None:
+                details.nodes += (redundant,)
+                number = details.fields.get("unit_number", "")
+                toc.entries = [entry for entry in toc.entries
+                               if not re.match(rf"^unit\s+{re.escape(number)}\s*\b", entry.title, re.I)]
+        return details
 
     removed = set(cover.nodes)
     start = next((index for index, node in enumerate(nodes)
@@ -225,6 +234,40 @@ def detect_details_page(body, toc):
                            {**cover.fields, **details.fields}, cover.nodes + details.nodes)
     cover.reason = details.reason
     return cover
+
+
+def _redundant_unit_title_after_toc(nodes, toc, fields):
+    """Find a repeated unit title that forms a title-only page, not teaching."""
+    number = fields.get("unit_number", "")
+    unit_name = normalise_heading_text(fields.get("unit_name", "")).casefold()
+    if not number or not unit_name:
+        return None
+    seen_toc = False
+    title = None
+    for node in nodes:
+        if _is_toc_block(node, toc.nodes):
+            seen_toc = True
+            continue
+        if not seen_toc:
+            continue
+        if _layout_only(node):
+            continue
+        if node.tag != qn("p"):
+            return None
+        value = normalise_heading_text(paragraph_text(node)).casefold()
+        if title is None:
+            if (re.match(rf"^unit\s+{re.escape(number)}\b", value)
+                    and unit_name in value):
+                title = node
+                continue
+            return None
+        # Only remove the unit-title paragraph if the next visible content is
+        # a numbered teaching section. A following prose paragraph means the
+        # title is an actual content heading and must stay.
+        if re.match(rf"^{re.escape(number)}\.\d+\s+", value):
+            return title
+        return None
+    return None
 
 
 def _followed_by_separator(nodes, toc_nodes):
@@ -295,12 +338,74 @@ def _numbered_details(nodes, toc_nodes, toc_anchors):
     return DetailsPage("identified", fields=fields, nodes=_bookended_prefix(nodes, index + 1, toc_nodes))
 
 
+def _unit_cover_details(nodes, toc):
+    """Recognise an unlabelled four-line qualification/unit cover before a TOC."""
+    if not toc.entries:
+        return None
+    visible = []
+    for index, node in enumerate(nodes[:80]):
+        if _is_toc_block(node, toc.nodes):
+            break
+        if _layout_only(node):
+            if _page_break(node) or _section_break(node):
+                return None
+            continue
+        if (node.tag != qn("p") or paragraph_style(node).casefold().startswith("heading")
+                or not _owns_only_toc_bookmarks(node, set())):
+            return None
+        visible.append((index, normalise_heading_text(paragraph_text(node))))
+        if len(visible) > 4:
+            return None
+    else:
+        return None
+
+    if len(visible) != 4:
+        return None
+    qualification, unit_line, unit_name, unit_reference = [text for _, text in visible]
+    unit = NUMBERED_LABEL.fullmatch(unit_line)
+    award = AWARDING_BODY.match(qualification)
+    if (not award or not CREDENTIAL.match(qualification[award.end():].strip())
+            or not unit or unit[1].casefold() != "unit" or unit[3]
+            or not UNIT_REFERENCE_LINE.fullmatch(unit_reference)
+            or not unit_name or not _valid_value("unit_name", unit_name)):
+        return None
+    first_toc_title = normalise_heading_text(toc.entries[0].title).casefold()
+    toc_matches = unit_name.casefold() in first_toc_title and f"unit {unit[2]}" in first_toc_title
+    # A source TOC can have a stale first title while the actual body unit
+    # heading still confirms the metadata cover. Check that heading before
+    # retaining an otherwise unambiguous four-line details page.
+    after_toc = False
+    first_body_title = ""
+    for node in nodes:
+        if _is_toc_block(node, toc.nodes):
+            after_toc = True
+            continue
+        if after_toc and node.tag == qn("p"):
+            first_body_title = normalise_heading_text(paragraph_text(node)).casefold()
+            if first_body_title:
+                break
+    body_matches = unit_name.casefold() in first_body_title and f"unit {unit[2]}" in first_body_title
+    if not (toc_matches or body_matches):
+        return None
+
+    fields = {}
+    if not _record(fields, "qualification", qualification):
+        return None
+    fields.update(unit_number=unit[2], unit_name=unit_name,
+                  unit_reference=re.sub(r"\s+", "", unit_reference))
+    return DetailsPage("identified", "unit_cover", fields,
+                       _bookended_prefix(nodes, visible[-1][0] + 1, toc.nodes))
+
+
 def _academic_details(nodes, toc, *, after_slc_cover=False):
     toc_nodes = toc.nodes
     toc_anchors = {entry.anchor for entry in toc.entries if entry.anchor.casefold().startswith("_toc")}
     numbered = _numbered_details(nodes, toc_nodes, toc_anchors)
     if numbered is not None:
         return numbered
+    unit_cover = _unit_cover_details(nodes, toc)
+    if unit_cover is not None:
+        return unit_cover
     toc_titles = {entry.key for entry in toc.entries}
     fields = {}
     metadata_prefix = False
@@ -404,10 +509,21 @@ def _academic_details(nodes, toc, *, after_slc_cover=False):
 
 def clear_leading_page_break(body, toc_nodes):
     """Avoid stacking a source page break on the generated TOC page break."""
-    for node in body:
+    for node in list(body):
         if _is_toc_block(node, toc_nodes):
             continue
         if node.tag != qn("p"):
+            return
+        if _words(paragraph_text(node)):
+            props = node.find(qn("pPr"))
+            if props is not None:
+                page_before = props.find(qn("pageBreakBefore"))
+                if page_before is not None:
+                    props.remove(page_before)
+            return
+        if any(child.tag in PROTECTED or child.tag.rsplit("}", 1)[-1] in {
+            "drawing", "pict", "txbxContent", "oMath", "oMathPara", "sym", "contentPart",
+        } for child in node.iter()):
             return
         props = node.find(qn("pPr"))
         if props is not None:
@@ -418,6 +534,7 @@ def clear_leading_page_break(body, toc_nodes):
             for child in list(run):
                 if child.tag == qn("br") and child.get(qn("type")) == "page":
                     run.remove(child)
-                elif child.tag not in {qn("rPr"), qn("lastRenderedPageBreak")}:
-                    return
-        return
+        if _layout_only(node) and not _section_break(node):
+            body.remove(node)
+        elif _section_break(node):
+            return

@@ -149,7 +149,7 @@ def test_stale_bookmark_conflicts_with_text_match():
     source = docx_bytes(doc)
 
     output = format_doc(source)
-    assert toc_rows(output) == [("Introduction", "TOC1")]
+    assert toc_rows(output) == []
     assert "toc_target_conflict" in findings(run_quality(output, source).report)
 
 
@@ -201,12 +201,40 @@ def test_manual_toc_preserves_teaching_before_it_and_flags_stale_and_ambiguous_e
     output = format_doc(source)
     assert toc_rows(output) == [
         ("1.1 Preparation", "TOC1"), ("1.1.1 Equipment", "TOC2"),
-        ("1.1.1.1 Cleaning", "TOC3"),
     ]
     report = run_quality(output, source).report
     assert report["unmatched_source_paragraphs"] == 0
     assert {"toc_heading_ambiguous", "toc_heading_missing"} <= findings(report)
     assert [level for title, level, _ in profile(output) if title == "Shared title"] == ["", ""]
+
+
+def test_subheading_outside_source_toc_stays_with_its_first_body_paragraph():
+    doc = Document()
+    doc.add_paragraph("Table of Contents")
+    add_toc_entry(doc, "2.1 Safety", 1)
+    doc.add_paragraph("2.1 Safety", "Heading 1")
+    doc.add_paragraph("Inspections help maintain safe environments.")
+    subheading = doc.add_paragraph("Recording and Reporting Accidents and Incidents")
+    subheading.add_run().bold = True
+    outline = OxmlElement("w:outlineLvl")
+    outline.set(qn("w:val"), "1")
+    subheading._p.get_or_add_pPr().append(outline)
+    doc.add_paragraph("Accurate record keeping is important for monitoring safety.")
+
+    output = format_doc(docx_bytes(doc))
+    assert toc_rows(output) == [("2.1 Safety", "TOC1")]
+    with zipfile.ZipFile(BytesIO(output)) as package:
+        root = parse(package.read("word/document.xml"))
+    paragraph = next(p for p in root.iter(qn("w:p")) if
+                     "".join(t.text or "" for t in p.iter(qn("w:t")))
+                     == "Recording and Reporting Accidents and Incidents")
+    props = paragraph.find(qn("w:pPr"))
+    assert props.find(qn("w:pStyle")).get(qn("w:val")) == "Normal"
+    assert props.find(qn("w:outlineLvl")) is None
+    assert props.find(qn("w:keepNext")).get(qn("w:val")) == "1"
+    assert ("Accurate record keeping is important for monitoring safety.", "") in [
+        (title, level) for title, level, _ in profile(output)
+    ]
 
 
 def test_missing_or_unclosed_toc_preserves_content_uses_styles_and_flags_manual_peers():

@@ -159,6 +159,55 @@ def collapse_excess_blank_paragraphs(
     return removed
 
 
+def remove_repeated_adjacent_headings(body: ET.Element) -> int:
+    """Remove only identical consecutive headings with no teaching text between."""
+    previous = None
+    removed = 0
+    for child in list(body):
+        if child.tag in (wt("bookmarkStart"), wt("bookmarkEnd")):
+            continue
+        if child.tag != wt("p"):
+            previous = None
+            continue
+        title = " ".join(_paragraph_text(child).split()).casefold()
+        style = _paragraph_style(child)
+        if not title:
+            if child.find(".//" + wt("br")) is not None:
+                previous = None
+            continue
+        current = (style, title) if _is_heading_style(style) else None
+        if current is not None and current == previous:
+            body.remove(child)
+            removed += 1
+            continue
+        previous = current
+    return removed
+
+
+def trim_excess_body_spacing(body: ET.Element) -> int:
+    """Cap extreme direct paragraph spacing without changing teaching words."""
+    changed = 0
+    for paragraph in body.iter(wt("p")):
+        if _is_heading_style(_paragraph_style(paragraph)):
+            continue
+        properties = paragraph.find(wt("pPr"))
+        spacing = properties.find(wt("spacing")) if properties is not None else None
+        if spacing is None:
+            continue
+        adjusted = False
+        for attribute in ("before", "after"):
+            try:
+                value = int(spacing.get(wt(attribute), "0"))
+            except ValueError:
+                continue
+            if value > 240:
+                spacing.set(wt(attribute), "120")
+                adjusted = True
+        if adjusted:
+            changed += 1
+    return changed
+
+
 def _headings_without_intervening_content(
     body: ET.Element,
 ) -> set[ET.Element]:
@@ -201,7 +250,7 @@ def force_headings_to_new_pages(
     *,
     skip_first_top_level_heading: bool = True,
 ) -> int:
-    """Add ``pageBreakBefore`` to every Heading 1-3 paragraph.
+    """Start headings on new pages without stranding adjacent heading pairs.
 
     When a generated TOC is immediately followed by a manual page break, the
     first top-level heading does not need a second page-break instruction. It
@@ -210,27 +259,37 @@ def force_headings_to_new_pages(
     The returned count is the number of Heading 1-3 paragraphs governed by the
     rule, including a first heading that is already separated by the TOC break.
     """
-    first_block = _first_meaningful_top_level_block(body)
     first_heading_to_skip = None
-    if (
-        skip_first_top_level_heading
-        and first_block is not None
-        and first_block.tag == wt("p")
-        and _is_heading_style(_paragraph_style(first_block))
-    ):
-        first_heading_to_skip = first_block
+    if skip_first_top_level_heading:
+        # Unit metadata immediately after the TOC belongs with the first
+        # teaching heading. A break before that heading strands the unit name
+        # and reference on their own almost-empty page and shifts every TOC
+        # number by one.
+        for child in list(body):
+            if child.tag == wt("sectPr"):
+                continue
+            if child.tag != wt("p"):
+                break
+            if not _paragraph_text(child) and child.find(".//" + wt("drawing")) is None:
+                continue
+            style = _paragraph_style(child)
+            if _is_heading_style(style):
+                first_heading_to_skip = child
+                break
+            if style not in {"UnitDetail", "UnitReference"}:
+                break
 
     parent_map = {
         child: parent
         for parent in body.iter()
         for child in list(parent)
     }
-
     headings_after_headings = _headings_without_intervening_content(body)
 
     governed = 0
     for paragraph in body.iter(wt("p")):
-        if not _is_heading_style(_paragraph_style(paragraph)) or not paragraph_text(paragraph).strip():
+        style = _paragraph_style(paragraph)
+        if not _is_heading_style(style) or not paragraph_text(paragraph).strip():
             continue
 
         # Text inside a drawing/text box is not part of the document's normal
@@ -245,18 +304,39 @@ def force_headings_to_new_pages(
         if inside_text_box:
             continue
 
+        p_pr = _ensure_p_pr(paragraph)
+        existing = p_pr.find(wt("pageBreakBefore"))
+        if existing is not None:
+            p_pr.remove(existing)
+        # Replace an explicit standalone break with pageBreakBefore, so one
+        # heading cannot create two consecutive page starts (a blank page).
+        siblings = list(body)
+        if paragraph in siblings:
+            position = siblings.index(paragraph)
+            if position:
+                previous = siblings[position - 1]
+                breaks = previous.findall(".//" + wt("br"))
+                if (previous.tag == wt("p") and not _paragraph_text(previous)
+                        and len(breaks) == 1
+                        and breaks[0].get(wt("type")) == "page"
+                        and previous.find(".//" + wt("drawing")) is None
+                        and previous.find(".//" + wt("pict")) is None):
+                    body.remove(previous)
+
         governed += 1
         if paragraph is first_heading_to_skip:
             # The generated page break after the TOC already starts this
             # heading on a new page.
             continue
 
-        if paragraph in headings_after_headings:
-            # Keep a heading and its first subsection on the same page when
-            # only unresolved image markers, if any, separate them.
+        if (paragraph in headings_after_headings
+                and _paragraph_text(paragraph).casefold().rstrip(":").strip()
+                != "suggested resources for further reference"):
+            # An adjacent parent heading and its first subheading share the
+            # parent's new page rather than creating an orphan title page.
             continue
 
-        _insert_page_break_before(_ensure_p_pr(paragraph))
+        _insert_page_break_before(p_pr)
 
     return governed
 
@@ -272,7 +352,9 @@ def apply_clean_pagination(body: ET.Element) -> int:
 
     Text inside drawing/text boxes is deliberately ignored because it belongs
     to positioned artwork such as the generated cover rather than normal page
-    flow.
+    flow. Table rows are protected separately: paragraph-level keep controls
+    do not stop Word/LibreOffice from splitting different cells of the same
+    row at a page boundary.
     """
 
     parent_map = {
@@ -308,6 +390,25 @@ def apply_clean_pagination(body: ET.Element) -> int:
         p_pr.insert(insert_at, element)
         return changed_here
 
+    def is_bold_subheading(paragraph: ET.Element, p_pr: ET.Element, in_table: bool) -> bool:
+        """Recognise short bold Normal paragraphs used as unstyled subheads."""
+        value = _paragraph_text(paragraph)
+        if (in_table or _paragraph_style(paragraph) not in {"", "Normal"}
+                or len(value) > 100 or len(value.split()) > 12
+                or value.endswith((".", "!", "?"))
+                or p_pr.find(wt("numPr")) is not None
+                or paragraph.find(".//" + wt("hyperlink")) is not None):
+            return False
+        text_runs = [run for run in paragraph.iter(wt("r"))
+                     if any((node.text or "").strip() for node in run.iter(wt("t")))]
+        if not text_runs:
+            return False
+        for run in text_runs:
+            bold = run.find(wt("rPr") + "/" + wt("b"))
+            if bold is None or bold.get(wt("val"), "1").lower() in {"0", "false", "off"}:
+                return False
+        return True
+
     changed = 0
     for paragraph in body.iter(wt("p")):
         if not _paragraph_text(paragraph):
@@ -315,10 +416,13 @@ def apply_clean_pagination(body: ET.Element) -> int:
 
         ancestor = parent_map.get(paragraph)
         inside_text_box = False
+        in_table = False
         while ancestor is not None and ancestor is not body:
             if ancestor.tag == wt("txbxContent"):
                 inside_text_box = True
                 break
+            if ancestor.tag == wt("tc"):
+                in_table = True
             ancestor = parent_map.get(ancestor)
         if inside_text_box:
             continue
@@ -326,7 +430,8 @@ def apply_clean_pagination(body: ET.Element) -> int:
         p_pr = _ensure_p_pr(paragraph)
         paragraph_changed = False
 
-        if _is_heading_style(_paragraph_style(paragraph)):
+        if (_is_heading_style(_paragraph_style(paragraph))
+                or is_bold_subheading(paragraph, p_pr, in_table)):
             paragraph_changed = ensure_control(p_pr, "keepNext") or paragraph_changed
 
         paragraph_changed = ensure_control(p_pr, "keepLines") or paragraph_changed
@@ -335,6 +440,85 @@ def apply_clean_pagination(body: ET.Element) -> int:
         if paragraph_changed:
             changed += 1
 
+    # A table row is the smallest useful pagination unit for ordinary teaching
+    # tables. Without w:cantSplit, Word and LibreOffice may put the remaining
+    # paragraphs from one cell on the next page while leaving the neighbouring
+    # cells visually empty on the first page. That is the characteristic
+    # broken-table layout seen in exported PDFs.
+    for row in body.iter(wt("tr")):
+        tr_pr = row.find(wt("trPr"))
+        if tr_pr is None:
+            tr_pr = ET.Element(wt("trPr"))
+            row.insert(0, tr_pr)
+
+        cant_split = tr_pr.find(wt("cantSplit"))
+        if cant_split is None:
+            cant_split = ET.SubElement(tr_pr, wt("cantSplit"))
+        cant_split.set(wt("val"), "1")
+
+    return changed
+
+
+def fit_tables_to_page(body: ET.Element, available_width: int = 9026) -> int:
+    """Scale only overwide teaching tables to the A4 text area.
+
+    Keep their existing column proportions, cell alignment, borders and header
+    styling. The generated footer lives in another part and is not touched.
+    """
+    changed = 0
+    for table in body.iter(wt("tbl")):
+        properties = table.find(wt("tblPr"))
+        if properties is None:
+            continue
+        alignment_fixed = False
+        for row in table.findall(wt("tr")):
+            row_props = row.find(wt("trPr"))
+            if row_props is not None and row_props.find(wt("tblHeader")) is not None:
+                continue
+            for cell in row.findall(wt("tc")):
+                for paragraph in cell.iter(wt("p")):
+                    p_pr = paragraph.find(wt("pPr"))
+                    alignment = p_pr.find(wt("jc")) if p_pr is not None else None
+                    if alignment is not None and alignment.get(wt("val")) in {"both", "distribute"}:
+                        alignment.set(wt("val"), "left")
+                        alignment_fixed = True
+        grid = table.find(wt("tblGrid"))
+        columns = list(grid.findall(wt("gridCol"))) if grid is not None else []
+
+        def width_of(node: ET.Element | None) -> int:
+            try:
+                return int(node.get(wt("w"), "0")) if node is not None else 0
+            except ValueError:
+                return 0
+
+        table_width = properties.find(wt("tblW"))
+        declared = width_of(table_width) if table_width is not None and table_width.get(wt("type")) == "dxa" else 0
+        grid_total = sum(width_of(col) for col in columns)
+        current = max(declared, grid_total)
+        if current <= available_width:
+            if alignment_fixed:
+                changed += 1
+            continue
+        scale = available_width / current
+        if table_width is not None:
+            table_width.set(wt("w"), str(available_width))
+            table_width.set(wt("type"), "dxa")
+        if columns:
+            remaining = min(available_width, round(grid_total * scale))
+            for column in columns[:-1]:
+                scaled = max(1, min(remaining - 1, round(width_of(column) * scale)))
+                column.set(wt("w"), str(scaled))
+                remaining -= scaled
+            columns[-1].set(wt("w"), str(max(1, remaining)))
+        for cell in table.iter(wt("tc")):
+            cell_properties = cell.find(wt("tcPr"))
+            cell_width = cell_properties.find(wt("tcW")) if cell_properties is not None else None
+            if cell_width is not None and cell_width.get(wt("type")) == "dxa":
+                cell_width.set(wt("w"), str(max(1, round(width_of(cell_width) * scale))))
+        indent = properties.find(wt("tblInd"))
+        if indent is not None and width_of(indent) > 0:
+            indent.set(wt("w"), "0")
+        changed += 1
     return changed
 
 

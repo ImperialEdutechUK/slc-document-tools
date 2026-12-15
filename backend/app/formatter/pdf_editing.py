@@ -244,12 +244,9 @@ def _span_style_for_rect(page: fitz.Page, rect: fitz.Rect) -> dict:
 
 
 def _garamond_fontfile(existing_font: str) -> str | None:
-    """Use the bundled Garamond family when available, matching basic style."""
+    """Use the bundled Garamond family, matching the source bold/italic style."""
     fonts_dir = Path(__file__).resolve().parents[2] / "fonts"
     existing_lower = existing_font.lower()
-
-    if "garamond" not in existing_lower:
-        return None
 
     candidates: list[str]
     if "bold" in existing_lower:
@@ -299,14 +296,29 @@ def _builtin_pdf_font(existing_font: str) -> str:
     return "helv"
 
 
+def _in_footer_course_area(page: fitz.Page, rect: fitz.Rect) -> bool:
+    """Match the centred course-name slot, leaving outer footer items alone."""
+    centre = (rect.x0 + rect.x1) / 2
+    return (rect.y0 >= page.rect.y0 + page.rect.height * 0.90
+            and page.rect.x0 + page.rect.width * 0.28 <= centre
+            <= page.rect.x0 + page.rect.width * 0.72)
+
+
 def replace_pdf_text(
     pdf_bytes: bytes,
     replacements: Iterable[tuple[str, str]],
+    *,
+    footer_course_only: bool = False,
+    exclude_footer_course: bool = False,
 ) -> tuple[bytes, list[dict]]:
     """
     Replace exact visible text matches while preserving the page artwork.
 
-    Text is removed with text-only redaction so images and vector backgrounds are
+    When footer_course_only is set, only matches in the centred course-name
+    position at the bottom of each page are changed. When exclude_footer_course
+    is set, general replacements leave that slot for the dedicated footer edit.
+    Copyright and page-number zones are left alone. Text is removed with
+    text-only redaction so images and vector backgrounds are
     retained. Replacement text is drawn into the same bounding box using the
     detected size/colour and the bundled Garamond family when available.
     """
@@ -342,6 +354,10 @@ def replace_pdf_text(
 
             for page in document:
                 matches = page.search_for(find_text)
+                if footer_course_only:
+                    matches = [rect for rect in matches if _in_footer_course_area(page, rect)]
+                elif exclude_footer_course:
+                    matches = [rect for rect in matches if not _in_footer_course_area(page, rect)]
                 if not matches:
                     continue
 
@@ -356,9 +372,10 @@ def replace_pdf_text(
 
                 for rect, style in pending:
                     if replace_text:
+                        cover_match = page.number == 0 and not footer_course_only
                         fontfile = _garamond_fontfile(style["font"])
                         fontname = (
-                            "slc_garamond"
+                            f"slc_{Path(fontfile).stem.lower()}"
                             if fontfile
                             else _builtin_pdf_font(style["font"])
                         )
@@ -372,6 +389,26 @@ def replace_pdf_text(
                             rect.x1,
                             min(page.rect.y1, rect.y1 + 2.5),
                         )
+                        if footer_course_only:
+                            # The old title may be very short (e.g. "test").
+                            # Draw the new title in the full centre footer slot
+                            # without colliding with the outer copyright/page zones.
+                            text_rect = fitz.Rect(
+                                page.rect.x0 + page.rect.width * 0.28,
+                                max(page.rect.y0, rect.y0 - 2),
+                                page.rect.x0 + page.rect.width * 0.72,
+                                min(page.rect.y1, rect.y1 + 4),
+                            )
+                        elif cover_match:
+                            # A short original word must not force its new cover
+                            # text down to a tiny font. Keep the original point
+                            # size and allow the full line width of the cover.
+                            text_rect = fitz.Rect(
+                                rect.x0,
+                                rect.y0,
+                                page.rect.x1 - max(30, page.rect.width * 0.08),
+                                min(page.rect.y1, rect.y0 + max(fontsize * 1.7, rect.height + 6)),
+                            )
 
                         # If the new text is wider, shrink it gradually so the page
                         # layout is not pushed into neighbouring content.
@@ -383,7 +420,14 @@ def replace_pdf_text(
                                 test_font = fitz.Font(fontname)
                             width = test_font.text_length(replace_text, fontsize=fontsize)
                             if width > text_rect.width and width > 0:
+                                if cover_match:
+                                    raise PdfEditingError(
+                                        "Replacement cover text is too long at the original font size. "
+                                        "Shorten it or split it across the cover lines."
+                                    )
                                 fontsize = max(5.0, fontsize * (text_rect.width / width) * 0.96)
+                        except PdfEditingError:
+                            raise
                         except Exception:
                             pass
 
@@ -394,29 +438,38 @@ def replace_pdf_text(
                             fontfile=fontfile,
                             fontsize=fontsize,
                             color=style["color"],
-                            align=0,
+                            align=1 if footer_course_only else 0,
                             overlay=True,
                         )
 
                         # A negative return means the text did not fit. Retry once
                         # with the minimum practical size before leaving it blank.
+                        if cover_match and remaining < 0:
+                            raise PdfEditingError(
+                                "Replacement cover text does not fit at the original font size. "
+                                "Shorten it or split it across the cover lines."
+                            )
                         if remaining < 0 and fontsize > 5.0:
-                            page.insert_textbox(
+                            remaining = page.insert_textbox(
                                 text_rect,
                                 replace_text,
                                 fontname=fontname,
                                 fontfile=fontfile,
                                 fontsize=5.0,
                                 color=style["color"],
-                                align=0,
+                                align=1 if footer_course_only else 0,
                                 overlay=True,
                             )
+                        if footer_course_only and remaining < 0:
+                            raise PdfEditingError("The new footer course name is too long to fit in the centre footer area.")
 
                     count += 1
 
             report.append({"find": find_text, "replace": replace_text, "matches": count})
 
         output = document.tobytes(garbage=4, deflate=True)
+    except PdfEditingError:
+        raise
     except Exception as exc:
         raise PdfEditingError("The PDF text could not be replaced safely.") from exc
     finally:
@@ -633,8 +686,9 @@ def replace_pdf_cover_and_text(
     cover_bytes: bytes | None = None,
     cover_filename: str | None = None,
     replacements: Iterable[tuple[str, str]] | None = None,
+    footer_replacement: tuple[str, str] | None = None,
 ) -> tuple[bytes, dict]:
-    """Apply an optional cover replacement and optional text replacements."""
+    """Apply optional cover, general-text, and footer-name replacements."""
     _read_pdf(pdf_bytes)
 
     updated = pdf_bytes
@@ -647,15 +701,27 @@ def replace_pdf_cover_and_text(
 
     pairs = list(replacements or [])
     if pairs:
-        updated, replacement_report = replace_pdf_text(updated, pairs)
+        updated, replacement_report = replace_pdf_text(
+            updated, pairs, exclude_footer_course=footer_replacement is not None
+        )
 
-    if not cover_replaced and not pairs:
-        raise PdfEditingError("Upload a replacement cover or add at least one text replacement.")
+    footer_report: list[dict] = []
+    if footer_replacement is not None:
+        if not footer_replacement[0].strip():
+            raise PdfEditingError("Enter the existing footer course name to find.")
+        updated, footer_report = replace_pdf_text(updated, [footer_replacement], footer_course_only=True)
+        if not footer_report[0]["matches"]:
+            raise PdfEditingError("The footer course name was not found in the centre footer area.")
+
+    if not cover_replaced and not pairs and footer_replacement is None:
+        raise PdfEditingError("Add at least one cover or footer text replacement.")
 
     return updated, {
         "cover_replaced": cover_replaced,
         "text_replacements": replacement_report,
         "text_matches": sum(item["matches"] for item in replacement_report),
+        "footer_replacement": footer_report[0] if footer_report else None,
+        "footer_matches": footer_report[0]["matches"] if footer_report else 0,
         "pages": get_pdf_page_count(updated),
     }
 

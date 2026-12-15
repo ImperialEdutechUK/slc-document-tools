@@ -223,7 +223,7 @@ def test_without_details_preserves_academic_opening_even_with_page_break():
     output = format_doc(source)
     assert body_rows(output)[:3] == [
         ("Observe how the test kit reacts", ""),
-        ("Learning outcomes", "Heading1"),
+        ("Learning outcomes", "Normal"),
         ("Record every observation with the date and time.", ""),
     ]
     qa = run_quality(output, source).report
@@ -298,6 +298,73 @@ def test_labelled_details_without_a_break_or_original_toc():
     assert body_rows(output) == [
         ("1.1 Safe handling", "Heading1"), ("Academic content after the metadata.", ""),
     ]
+
+
+def test_unit_cover_before_toc_is_removed_and_suggested_resources_start_new_page():
+    doc = Document()
+    doc.add_paragraph("NCFE Level 3 Award in Supporting Teaching and Learning (RQF)")
+    doc.add_paragraph("Unit 2")
+    doc.add_paragraph("Support health and safety in a learning environment")
+    doc.add_paragraph("A/616/5879")
+    doc.add_paragraph()
+    doc.add_paragraph("Table of Contents")
+    doc.add_paragraph("Unit 2 – Support health and safety in a learning environment\t3")
+    doc.add_page_break()
+    doc.add_paragraph("Unit 2 – Support health and safety in a learning environment", "Heading 1")
+    doc.add_paragraph("Keep this original teaching content unchanged.")
+    doc.add_paragraph("Suggested Resources for Further Reference")
+    doc.add_paragraph("Keep this original resource entry unchanged.")
+
+    source = serialise(doc)
+    output = format_doc(source)
+    assert body_rows(output) == [
+        ("Unit 2 – Support health and safety in a learning environment", "Heading1"),
+        ("Keep this original teaching content unchanged.", ""),
+        ("Suggested Resources for Further Reference", "Heading1"),
+        ("Keep this original resource entry unchanged.", ""),
+    ]
+    assert [title for title, _ in cached_entries(output)] == [
+        "Unit 2 – Support health and safety in a learning environment",
+        "Suggested Resources for Further Reference",
+    ]
+    formatted = Document(BytesIO(output))
+    reference = next(p for p in formatted.paragraphs
+                     if p.text == "Suggested Resources for Further Reference")
+    assert reference._p.find(qn("w:pPr") + "/" + qn("w:pageBreakBefore")) is not None
+    assert run_quality(output, source).report["details_page"]["status"] == "removed"
+
+
+def test_unit_cover_is_removed_when_first_toc_title_is_stale_but_body_heading_matches():
+    doc = Document()
+    for line in (
+        "NCFE Level 3 Award in Supporting Teaching and Learning (RQF)",
+        "Unit 3",
+        "Understand how to safeguard children and young people",
+        "M/616/5880",
+    ):
+        doc.add_paragraph(line)
+    doc.add_paragraph("Table of Contents")
+    doc.add_paragraph("Unit 3 – Understand another topic\t3")
+    doc.add_page_break()
+    doc.add_page_break()
+    doc.add_paragraph("Unit 3 – Understand how to safeguard children and young people", "Heading 1")
+    doc.add_paragraph("3.3 Understand the learning environment", "Heading 1")
+    doc.add_paragraph("Original teaching text must remain unchanged.")
+    source = serialise(doc)
+
+    output = format_doc(source)
+    assert body_rows(output) == [
+        ("3.3 Understand the learning environment", "Heading1"),
+        ("Original teaching text must remain unchanged.", ""),
+    ]
+    assert run_quality(output, source).report["details_page"]["status"] == "removed"
+    formatted = Document(BytesIO(output))
+    first_body = next(i for i, p in enumerate(formatted.paragraphs)
+                      if p.text.startswith("3.3 Understand the learning environment"))
+    page_breaks_before_body = sum(
+        len(p._p.xpath(".//w:br[@w:type='page']")) for p in formatted.paragraphs[:first_body]
+    )
+    assert page_breaks_before_body <= 2  # cover break and generated TOC break only
 
 
 @pytest.mark.parametrize("unit_name", ["Shared laboratory unit", ""])

@@ -1,0 +1,160 @@
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from docx import Document
+from docx.oxml.ns import qn
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from PIL import Image
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.services.gel_formatter import GelFormatterError, format_gel_document
+from app.database import Base, get_db
+from app.main import app, storage
+
+
+def _bytes(document):
+    output = BytesIO()
+    document.save(output)
+    return output.getvalue()
+
+
+def test_gel_formatter_preserves_body_and_replaces_only_footer_name():
+    source = Document()
+    source.add_heading("Original heading", level=1)
+    source.add_paragraph("Original body wording.")
+    source.add_table(rows=1, cols=1).cell(0, 0).text = "Original table text."
+    footer = source.sections[0].footer.paragraphs[0]
+    footer.add_run("© South ")
+    footer.add_run("London College")
+    footer.add_run(" | Page 1")
+
+    payload, details = format_gel_document(_bytes(source))
+    result = Document(BytesIO(payload))
+
+    assert [paragraph.text for paragraph in result.paragraphs] == [paragraph.text for paragraph in source.paragraphs]
+    assert result.tables[0].cell(0, 0).text == "Original table text."
+    assert result.sections[0].footer.paragraphs[0].text == "© Global Edulink | Page 1"
+    assert details["footer_replacements"] == 1
+    assert result.styles["Normal"].font.name == "Garamond"
+    assert result.styles["Normal"].font.size.pt == 12
+
+
+def test_gel_formatter_does_not_add_a_footer_when_none_exists():
+    source = Document()
+    source.add_paragraph("Keep this text.")
+    assert not any(rel.reltype == RT.FOOTER for rel in source.part.rels.values())
+
+    payload, details = format_gel_document(_bytes(source))
+    result = Document(BytesIO(payload))
+
+    assert result.paragraphs[0].text == "Keep this text."
+    assert not any(rel.reltype == RT.FOOTER for rel in result.part.rels.values())
+    assert details["footer_replacements"] == 0
+
+
+def test_gel_formatter_restyles_green_cover_without_changing_title():
+    source = Document()
+    image = Image.new("RGB", (300, 440), "white")
+    for y in range(320, 440):
+        for x in range(300):
+            image.putpixel((x, y), (25, 153, 160))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    source.add_paragraph().add_run().add_picture(BytesIO(buffer.getvalue()))
+    source.add_paragraph("")
+    source.add_paragraph("Original cover title")
+    source.add_heading("Original heading", level=1)
+
+    payload, details = format_gel_document(_bytes(source))
+    result = Document(BytesIO(payload))
+    blip = result.paragraphs[0]._p.xpath(".//a:blip")[0]
+    part = result.part.related_parts[blip.get(qn("r:embed"))]
+    with Image.open(BytesIO(part.blob)) as cover:
+        assert cover.convert("RGB").getpixel((150, 400)) == (17, 22, 27)
+    assert result.paragraphs[2].text == "Original cover title"
+    assert result.paragraphs[3].text == "Original heading"
+    assert result.paragraphs[3]._p.xpath(".//w:pBdr/w:left")[0].get(qn("w:color")) == "1F4E79"
+    assert details["cover_restyled"] is True
+
+
+def test_gel_formatter_places_course_and_unit_on_separate_cover_lines():
+    source = Document()
+    image = Image.new("RGB", (300, 440), (25, 153, 160))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    source.add_paragraph().add_run().add_picture(BytesIO(buffer.getvalue()))
+    source.add_paragraph("Old cover title")
+    source.add_heading("Lesson heading", level=1)
+    source.add_paragraph("Keep lesson wording.")
+
+    payload, details = format_gel_document(_bytes(source), "Course name", "Unit 01", "Unit title")
+    result = Document(BytesIO(payload))
+    assert [p.text for p in result.paragraphs[1:5]] == [
+        "Course name", "Unit 01: Unit title", "Lesson heading", "Keep lesson wording."
+    ]
+    assert details["cover_text_updated"] is True
+    assert result.paragraphs[1].runs[0].font.color.rgb == (255, 255, 255)
+
+
+def test_gel_formatter_requires_complete_cover_text():
+    source = Document()
+    source.add_paragraph("Keep wording.")
+    try:
+        format_gel_document(_bytes(source), "Course name", "", "Unit title")
+    except GelFormatterError as exc:
+        assert "Enter course name, unit number, and unit title" in str(exc)
+    else:
+        raise AssertionError("Partial cover text should not be accepted")
+
+
+def test_gel_formatter_route_is_registered_in_new_backend_build():
+    assert any(
+        route.path == "/api/v1/gel-formatter/format" and "POST" in route.methods
+        for route in app.routes
+    )
+
+
+def test_gel_upload_and_pdf_export_api():
+    engine = create_engine("sqlite+pysqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    def db():
+        with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = db
+    try:
+        with TemporaryDirectory() as tmp, patch.object(storage, "local_dir", Path(tmp)), patch.object(storage, "s3", None):
+            client = TestClient(app)
+            source = Document()
+            cover = BytesIO()
+            Image.new("RGB", (300, 440), (25, 153, 160)).save(cover, format="PNG")
+            source.add_paragraph().add_run().add_picture(BytesIO(cover.getvalue()))
+            source.add_paragraph("Old cover title")
+            source.add_paragraph("Keep this lesson text.")
+            upload = client.post(
+                "/api/v1/gel-formatter/format",
+                data={"course_name": "Course name", "unit_number": "01", "unit_title": "Unit title"},
+                files={"document": ("lesson.docx", _bytes(source), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            )
+            assert upload.status_code == 200, upload.text
+            job = upload.json()
+            output = Document(BytesIO(client.get(job["download_url"]).content))
+            assert [p.text for p in output.paragraphs[1:4]] == [
+                "Course name", "Unit 01: Unit title", "Keep this lesson text."
+            ]
+            with patch("app.main.convert_word_files", return_value=("lesson_GEL_formatted.pdf", b"%PDF-1.4 test", "application/pdf", {})) as convert:
+                pdf = client.post(f"/api/v1/jobs/{job['id']}/convert-to-pdf")
+            assert pdf.status_code == 200, pdf.text
+            assert pdf.json()["output_filename"] == "lesson_GEL_formatted.pdf"
+            assert convert.call_args.kwargs["preserve_pages"] is True
+            client.close()
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        engine.dispose()

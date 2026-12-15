@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 
-type Tab = "formatter" | "course-images" | "word-pdf" | "pdf-editor" | "pdf-replace";
+type Tab = "formatter" | "gel-formatter" | "course-images" | "word-pdf" | "pdf-editor" | "pdf-replace" | "pdf-cover-text";
 
 type JobResponse = {
   id: string;
@@ -34,7 +34,7 @@ type EditableParagraph = {
 };
 
 const API_BASE = (
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"
+  process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8080"
 ).replace(/\/$/, "");
 
 function apiUrl(path?: string | null) {
@@ -47,6 +47,16 @@ async function apiRequest(path: string, options: RequestInit) {
   const payload = await response.json().catch(() => ({}));
 
   if (!response.ok) {
+    if (response.status === 404 && path === "/api/v1/gel-formatter/format") {
+      if (!response.headers.get("content-type")?.includes("application/json")) {
+        throw new Error(
+          "The configured backend is not serving the API. Check its deployment URL, then try again."
+        );
+      }
+      throw new Error(
+        "GEL Formatter is not available on the connected backend. Deploy the updated backend to the active environment, then try again."
+      );
+    }
     throw new Error(
       payload.detail ||
         payload.error ||
@@ -299,9 +309,16 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
   const [draft, setDraft] = useState("");
   const [search, setSearch] = useState("");
   const [preview, setPreview] = useState("");
+  const [footer, setFooter] = useState({ course_text: "", copyright_text: "", page_label: " | Page", page_offset: 0, course_offset: 0, copyright_offset: 0, footer_parts: 0 });
+  const [footerLoaded, setFooterLoaded] = useState(false);
+  const [footerSaving, setFooterSaving] = useState(false);
   const endpoint = `/api/v1/formatter/jobs/${job.id}`;
   const quality = job.details?.quality;
   const pdfUrl = job.details?.qa_stale ? undefined : job.details?.qa_pdf?.url;
+  const chaptersQA = Object.values(quality?.chapters ?? {}) as { findings?: { code: string; message: string }[] }[];
+  const exportErrors = [...new Set(chaptersQA.flatMap(chapter =>
+    (chapter.findings ?? []).filter(finding => finding.code === "render_failed").map(finding => finding.message)
+  ))];
   const formattingFailures: { filename: string; reason: string }[] = batch ? job.details?.failures ?? [] : [];
   const linkedWarnings: string[] = job.details?.linked_images?.warnings ?? [];
   const failedImageDownloads = batch ? job.details?.linked_images?.failed ?? 0 : 0;
@@ -320,6 +337,16 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
     return () => { active = false; };
   }, [job.id, batch, endpoint]);
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
+
+  useEffect(() => {
+    let active = true;
+    setFooterLoaded(false);
+    if (batch || !job.download_url || !job.output_filename?.toLowerCase().endsWith(".docx")) return;
+    apiRequest(`/api/v1/jobs/${job.id}/footer-settings`, { method: "GET" })
+      .then(result => { if (active) { setFooter(result); setFooterLoaded(true); } })
+      .catch(err => { if (active) setError(err instanceof Error ? err.message : "Footer settings could not be loaded."); });
+    return () => { active = false; };
+  }, [batch, job.id, job.download_url, job.output_filename]);
 
   async function run(mode: "full" | "agent") {
     setWorking(true); setError(""); setStatus(mode === "agent" ? "Running formatting agent…" : "Checking current documents…");
@@ -368,6 +395,27 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
     finally { setWorking(false); }
   }
 
+  async function saveFooter() {
+    setFooterSaving(true); setError("");
+    try {
+      const result = await apiRequest(`/api/v1/jobs/${job.id}/edit-footer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          course_text: footer.course_text,
+          copyright_text: footer.copyright_text,
+          page_label: footer.page_label,
+          page_offset: footer.page_offset,
+          course_offset: footer.course_offset,
+          copyright_offset: footer.copyright_offset,
+        }),
+      });
+      onRevision(result);
+      setStatus("Footer saved in a new document revision.");
+    } catch (err) { setError(err instanceof Error ? err.message : "Footer edit failed."); }
+    finally { setFooterSaving(false); }
+  }
+
   const disabled = working || locked;
   const visible = paragraphs.filter(p => `${p.text} ${p.style}`.toLowerCase().includes(search.toLowerCase()));
   return (
@@ -375,7 +423,7 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
       <h3>Quality assurance and PDF export</h3>
       {job.details?.qa_stale && <div className="qa-notice">The document has changed. Previous QA and PDF results are no longer current.</div>}
       <div className="qa-actions">
-        <button type="button" className="button primary" disabled={disabled} onClick={() => run("full")}>{batch ? "Full QA & batch PDF export" : "Full QA & PDF export"}</button>
+        <button type="button" className="button primary" disabled={disabled} onClick={() => run("full")}>{batch ? "Generate PDF ZIP" : "Full QA & PDF export"}</button>
         <button type="button" className="button secondary" disabled={disabled} onClick={() => run("agent")}>Run formatter agent</button>
         {job.download_url && (
           <a className="button secondary" href={apiUrl(job.download_url)}>
@@ -389,6 +437,10 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
         )}
       </div>
       {error && <div className="error-box" role="alert">{error}</div>}
+      {batch && exportErrors.length > 0 && <div className="qa-notice" role="status">
+        <strong>{pdfUrl ? "Some PDFs could not be exported." : "PDF ZIP unavailable."}</strong>
+        {exportErrors.map(message => <p key={message}>{message}</p>)}
+      </div>}
       {formattingFailures.length > 0 && (
         <div className="qa-notice" role="alert">
           <strong>Chapters that could not be formatted</strong>
@@ -415,6 +467,24 @@ function FormatterQualityPanel({ job, batch, locked, onRevision, onWorking }: {
         <strong className={`qa-state ${quality.status}`}>{qualityLabel(quality.status)}</strong>
         {quality.pdf_expected > 0 && <span>{quality.pdf_count} of {quality.pdf_expected} eligible PDFs generated</span>}
       </div>}
+      {!batch && footerLoaded && footer.footer_parts > 0 && <section className="editor-subpanel card">
+        <h4>Footer editor</h4>
+        <p>Edit the footer text and make small horizontal position adjustments. The page-number format remains branded.</p>
+        <div className="footer-editor-grid">
+          <label className="input-label">Course / centre text<input value={footer.course_text} disabled={disabled || footerSaving} onChange={event => setFooter(current => ({ ...current, course_text: event.target.value }))} /></label>
+          <label className="input-label">Copyright text<input value={footer.copyright_text} disabled={disabled || footerSaving} onChange={event => setFooter(current => ({ ...current, copyright_text: event.target.value }))} /></label>
+          <label className="input-label">Page label<input value={footer.page_label} disabled={true} readOnly /></label>
+        </div>
+        <div className="footer-position-section">
+          <div className="footer-position-heading"><div><strong>Footer position</strong><span>Use small steps to nudge each item horizontally.</span></div></div>
+          <div className="footer-position-grid">
+            {([["course_offset", "Course"], ["copyright_offset", "Copyright"], ["page_offset", "Page"]] as const).map(([key, label]) => (
+              <div className="footer-position-control" key={key}><span className="footer-position-label">{label}</span><div className="footer-position-stepper"><button type="button" className="position-button" disabled={disabled || footerSaving || footer[key] <= -6} onClick={() => setFooter(current => ({ ...current, [key]: current[key] - 1 }))}>← Move left</button><output>{footer[key] === 0 ? "Default" : `${footer[key] > 0 ? "+" : ""}${footer[key]} step${Math.abs(footer[key]) === 1 ? "" : "s"}`}</output><button type="button" className="position-button" disabled={disabled || footerSaving || footer[key] >= 6} onClick={() => setFooter(current => ({ ...current, [key]: current[key] + 1 }))}>Move right →</button></div></div>
+            ))}
+          </div>
+        </div>
+        <div className="editor-subpanel-actions"><button type="button" className="button primary" disabled={disabled || footerSaving} onClick={saveFooter}>{footerSaving ? "Saving footer…" : "Save footer"}</button></div>
+      </section>}
       {batch && <div className="qa-batch-editor">
         <h4>Batch chapter editor</h4><p>Open and edit formatted chapters without extracting or re-uploading the course ZIP. Skipped assignment files are not edited or exported.</p>
         <label className="input-label">Formatted chapter<select value={chapter} disabled={disabled} onChange={event => chooseChapter(event.target.value)}><option value="">Select chapter</option>{chapters.map(name => <option key={name} value={name}>{name.replace(/^formatted\//, "")}</option>)}</select></label>
@@ -503,7 +573,7 @@ function FormatterPanel() {
     <form onSubmit={submit} className="panel-stack">
       <section className="hero compact">
         <div>
-          <h1>Document Formatter</h1>
+          <h1>SLC Formatter</h1>
           <p>
             Format Word documents, check the results, and export PDFs.
             Edit individual chapters in a ZIP batch.
@@ -1254,6 +1324,73 @@ function CourseImagesPanel() {
   );
 }
 
+function GelFormatterPanel() {
+  const [file, setFile] = useState<File | null>(null);
+  const [courseName, setCourseName] = useState("");
+  const [unitNumber, setUnitNumber] = useState("");
+  const [unitTitle, setUnitTitle] = useState("");
+  const [job, setJob] = useState<JobResponse | null>(null);
+  const [pdfJob, setPdfJob] = useState<JobResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!file || busy) return;
+    setBusy(true);
+    setError("");
+    setJob(null);
+    setPdfJob(null);
+    try {
+      const form = new FormData();
+      form.append("document", file);
+      form.append("course_name", courseName.trim());
+      form.append("unit_number", unitNumber.trim());
+      form.append("unit_title", unitTitle.trim());
+      setJob(await apiRequest("/api/v1/gel-formatter/format", { method: "POST", body: form }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "GEL formatting failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createPdf() {
+    if (!job || pdfBusy) return;
+    setPdfBusy(true);
+    setError("");
+    try {
+      setPdfJob(await apiRequest(`/api/v1/jobs/${job.id}/convert-to-pdf`, { method: "POST" }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "PDF export failed.");
+    } finally {
+      setPdfBusy(false);
+    }
+  }
+
+  return <form onSubmit={submit} className="panel-stack">
+    <section className="hero compact"><div><h1>GEL Formatter</h1><p>Apply the Global Edulink reference typography without changing document wording or structure. Existing South London College footer names become Global Edulink.</p></div></section>
+    <section className="card"><div className="section-heading"><div><h3>Upload Word document</h3><p>A4, Garamond body and heading styles, and the reference footer name.</p></div></div>
+      <FileField label="Source DOCX" accept=".docx" onChange={files => { setFile(files[0] || null); setJob(null); setPdfJob(null); setError(""); }} help={file?.name || "DOCX files supported"} />
+    </section>
+    <section className="card"><div className="section-heading"><div><h3>Cover text</h3><p>Enter all three fields to replace the existing cover title. Leave them blank to keep it. The course name appears first; the unit number and title appear together below it.</p></div></div>
+      <label className="input-label">Course name<input value={courseName} onChange={event => { setCourseName(event.target.value); setJob(null); setPdfJob(null); }} placeholder="Level 3 Award in Strategies for Supporting Children and Families with SEND" /></label>
+      <div className="two-column">
+        <label className="input-label">Unit number<input value={unitNumber} onChange={event => { setUnitNumber(event.target.value); setJob(null); setPdfJob(null); }} placeholder="01" /></label>
+        <label className="input-label">Unit title<input value={unitTitle} onChange={event => { setUnitTitle(event.target.value); setJob(null); setPdfJob(null); }} placeholder="Applying the Graduated Approach to Early Years SEND Support" /></label>
+      </div>
+    </section>
+    {error && <div className="error-box" role="alert">{error}</div>}
+    <button className="button primary large" type="submit" disabled={!file || busy || (!!(courseName.trim() || unitNumber.trim() || unitTitle.trim()) && !(courseName.trim() && unitNumber.trim() && unitTitle.trim()))}>{busy ? "Formatting…" : "Format Word document"}</button>
+    {job && <><JobResult job={job} title="GEL-formatted Word document ready" downloadLabel="Download Word document" showValidationReport={false} />
+      <section className="card compact-card"><p>{job.details?.footer_replacements ?? 0} footer name replacement(s). Other document text is unchanged.</p>
+        <button className="button secondary" type="button" onClick={createPdf} disabled={pdfBusy}>{pdfBusy ? "Exporting PDF…" : "Export PDF"}</button>
+      </section></>}
+    {pdfJob && <JobResult job={pdfJob} title="GEL-formatted PDF ready" downloadLabel="Download PDF" showValidationReport={false} />}
+  </form>;
+}
+
 function WordPdfPanel() {
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
@@ -1816,16 +1953,93 @@ function PdfCoverPanel() {
   );
 }
 
+function PdfCoverTextPanel() {
+  const [file, setFile] = useState<File | null>(null);
+  const [rows, setRows] = useState([{ find: "", replace: "" }]);
+  const [footerFind, setFooterFind] = useState("");
+  const [footerReplace, setFooterReplace] = useState("");
+  const [footerCoverRow, setFooterCoverRow] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [job, setJob] = useState<JobResponse | null>(null);
+  const matchedCoverRow = footerCoverRow === null ? null : rows[footerCoverRow];
+  const effectiveFooterFind = footerFind || matchedCoverRow?.find || "";
+  const effectiveFooterReplace = matchedCoverRow?.replace ?? footerReplace;
+
+  function updateRow(index: number, key: "find" | "replace", value: string) {
+    setRows(current => current.map((row, rowIndex) => rowIndex === index ? { ...row, [key]: value } : row));
+    setJob(null); setError("");
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!file) return;
+    const replacements = rows.filter(row => row.find.trim());
+    if (footerCoverRow !== null && (!matchedCoverRow?.find.trim() || !matchedCoverRow?.replace.trim())) {
+      setError("Choose a cover replacement with both existing and new text to match the footer."); return;
+    }
+    if (effectiveFooterReplace && !effectiveFooterFind.trim()) { setError("Enter the existing footer course name to find."); return; }
+    if (!replacements.length && !effectiveFooterFind.trim()) { setError("Add cover text or a footer course name to find."); return; }
+    setBusy(true); setError(""); setJob(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("replacements", JSON.stringify(replacements));
+      form.append("footer_find", effectiveFooterFind);
+      form.append("footer_replace", effectiveFooterReplace);
+      const result = await apiRequest("/api/v1/pdf/replace-cover-text", { method: "POST", body: form });
+      setJob(result);
+    } catch (err) { setError(err instanceof Error ? err.message : "PDF cover text replacement failed."); }
+    finally { setBusy(false); }
+  }
+
+  return <form onSubmit={submit} className="panel-stack">
+    <section className="hero compact"><div><h1>Replace PDF Cover &amp; Footer Text</h1><p>Replace visible PDF text or the footer course name while preserving the cover artwork and page layout.</p></div></section>
+    <section className="card"><div className="section-heading"><div><h3>Choose source PDF</h3><p>The uploaded original is never overwritten.</p></div></div>
+      <FileField label="Source PDF" accept=".pdf" onChange={files => { setFile(files[0] || null); setJob(null); setError(""); }} help={file?.name || "PDF only"} />
+    </section>
+    <section className="card"><div className="section-heading"><div><h3>Text replacements</h3><p>Text is replaced throughout the PDF. When you also change the footer course name below, that centred footer text is handled separately.</p></div></div>
+      {rows.map((row, index) => <div className="two-column" key={index}>
+        <label className="input-label">Find text<input value={row.find} onChange={event => updateRow(index, "find", event.target.value)} placeholder="Existing cover text" /></label>
+        <label className="input-label">Replace with<input value={row.replace} onChange={event => updateRow(index, "replace", event.target.value)} placeholder="New cover text" /></label>
+      </div>)}
+      <div className="editor-subpanel-actions"><button type="button" className="button secondary" onClick={() => setRows(current => [...current, { find: "", replace: "" }])} disabled={rows.length >= 50 || busy}>Add another replacement</button></div>
+    </section>
+    <section className="card"><div className="section-heading"><div><h3>Footer course name</h3><p>Changes only the centred course name in the footer. Copyright and page numbers stay unchanged.</p></div></div>
+      <label className="input-label">Match footer name to cover replacement
+        <select value={footerCoverRow ?? ""} onChange={event => { setFooterCoverRow(event.target.value === "" ? null : Number(event.target.value)); setFooterFind(""); setJob(null); setError(""); }}>
+          <option value="">Use a separate footer name</option>
+          {rows.map((row, index) => row.find.trim() && row.replace.trim()
+            ? <option value={index} key={index}>{row.find} → {row.replace}</option>
+            : null)}
+        </select>
+      </label>
+      <div className="two-column">
+        <label className="input-label">Existing footer course name<input value={effectiveFooterFind} onChange={event => { setFooterFind(event.target.value); setJob(null); setError(""); }} placeholder="Current course name" /></label>
+        <label className="input-label">New footer course name<input value={effectiveFooterReplace} disabled={footerCoverRow !== null} onChange={event => { setFooterReplace(event.target.value); setJob(null); setError(""); }} placeholder="New course name" /></label>
+      </div>
+    </section>
+    {error && <div className="error-box" role="alert">{error}</div>}
+    <button className="button primary large" disabled={!file || (!rows.some(row => row.find.trim()) && !effectiveFooterFind.trim()) || busy} type="submit">{busy ? "Replacing text…" : "Replace PDF text"}</button>
+    {job && <>
+      {effectiveFooterFind.trim() && <p className="success-box">Footer course name replaced {job.details?.footer_matches ?? 0} time(s).</p>}
+      <JobResult job={job} title="Updated PDF ready" downloadLabel="Download updated PDF" />
+    </>}
+  </form>;
+}
+
 /* -------------------------------------------------------
    MAIN APP
 ------------------------------------------------------- */
 
 const tools: { id: Tab; label: string }[] = [
-  { id: "formatter", label: "Document Formatter" },
+  { id: "formatter", label: "SLC Formatter" },
+  { id: "gel-formatter", label: "GEL Formatter" },
   { id: "course-images", label: "Find & Add Images" },
   { id: "word-pdf", label: "Word → PDF" },
   { id: "pdf-editor", label: "PDF Editor" },
   { id: "pdf-replace", label: "Replace PDF Cover" },
+  { id: "pdf-cover-text", label: "Replace Cover & Footer Text" },
 ];
 
 function ThemeSwitch() {
@@ -1894,10 +2108,12 @@ export default function Home() {
 
       <main className="workspace">
         {tab === "formatter" && <FormatterPanel />}
+        {tab === "gel-formatter" && <GelFormatterPanel />}
         {tab === "course-images" && <CourseImagesPanel />}
         {tab === "word-pdf" && <WordPdfPanel />}
         {tab === "pdf-editor" && <PdfEditorPanel />}
         {tab === "pdf-replace" && <PdfCoverPanel />}
+        {tab === "pdf-cover-text" && <PdfCoverTextPanel />}
       </main>
     </div>
   );

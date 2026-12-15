@@ -58,6 +58,37 @@ def test_source_integrity_detects_text_and_table_change():
     assert ('Aortic valve','',True) in profile(source) or any(t=='Aortic valve' and table for t,_,table in profile(source))
 
 
+def test_manual_numbered_list_conversion_keeps_qa_content_match():
+    d = Document()
+    d.add_paragraph('1.1 Main heading', style='Heading 1')
+    d.add_paragraph('Steps to take:')
+    d.add_paragraph('1. Identify the hazard')
+    d.add_paragraph('2. Report the hazard')
+    source = BytesIO(); d.save(source)
+    output = formatted(source.getvalue())
+    result = run_quality(output, source.getvalue())
+    assert result.report['unmatched_source_paragraphs'] == 0
+    with zipfile.ZipFile(BytesIO(output)) as archive:
+        root = parse(archive.read('word/document.xml'))
+    items = [p for p in root.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p')
+             if any(t in ''.join(n.text or '' for n in p.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t'))
+                    for t in ('Identify the hazard', 'Report the hazard'))]
+    assert len(items) == 2
+    assert all(p.find('.//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}numPr') is not None for p in items)
+
+
+def test_adjacent_duplicate_heading_removal_keeps_qa_content_match():
+    d = Document()
+    d.add_paragraph('1.1 Main heading', style='Heading 1')
+    d.add_paragraph('1.1 Main heading', style='Heading 1')
+    d.add_paragraph('Teaching content remains unchanged.')
+    source = BytesIO(); d.save(source)
+    output = formatted(source.getvalue())
+    result = run_quality(output, source.getvalue())
+    assert result.report['unmatched_source_paragraphs'] == 0
+    assert sum(t == '1.1 Main heading' for t, _, _ in profile(output)) == 1
+
+
 def test_agent_corrects_heading_without_altering_body_and_marks_render_failure():
     source=docx(); output=formatted(source)
     heading=next(p['index'] for p in get_editable_paragraphs(output) if p['text']=='1.1.1 Valves')
@@ -89,6 +120,30 @@ def test_rendered_checks_use_printed_page_number_and_flag_blank_page():
     assert any(args[2]=='page_mismatch' for args,_ in findings)
     assert any(args[2]=='blank_page' and kw['page']==4 for args,kw in findings)
     assert not any(args[2]=='sparse_page' and kw.get('page')==2 for args,kw in findings)
+
+
+def test_rendered_toc_maps_repeated_headings_by_outline_order():
+    pdf=fitz.open()
+    pdf.new_page().insert_text((80,80),'Cover')
+    contents=pdf.new_page()
+    contents.insert_text((80,80),'Table of Contents')
+    contents.insert_text((80,110),'Applying what you have learnt ........ 1')
+    contents.insert_text((80,130),'Applying what you have learnt ........ 2')
+    for number in (2,3):
+        page=pdf.new_page()
+        page.insert_text((80,80),'Applying what you have learnt')
+        page.insert_text((80,130),'Different teaching section.')
+        page.insert_text((60,800),f'{number} | Page')
+    pdf.set_toc([[1,'Applying what you have learnt',3],[1,'Applying what you have learnt',4]])
+    findings=[]
+    _,mapping=rendered_layout(
+        pdf.tobytes(),
+        [('Applying what you have learnt',1,None),('Applying what you have learnt',2,None)],
+        lambda *args,**kw:findings.append((args,kw)),
+    )
+    pdf.close()
+    assert mapping=={('Applying what you have learnt',0):2,('Applying what you have learnt',1):3}
+    assert not any(args[2]=='duplicate_title' for args,_ in findings)
 
 
 def test_patch_toc_preserves_other_content():

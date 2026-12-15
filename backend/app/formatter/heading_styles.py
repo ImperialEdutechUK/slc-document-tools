@@ -115,7 +115,10 @@ def expected_heading_style(text: str) -> str | None:
     # This recurring end-of-document section must always use the main
     # Heading 1 style, even though it is unnumbered. Accept an optional final
     # colon so minor authoring differences do not affect the result.
-    if lowered.rstrip(":").strip() == "resources for further reference":
+    if lowered.rstrip(":").strip() in {
+        "resources for further reference",
+        "suggested resources for further reference",
+    }:
         return "Heading1"
 
     if lowered in {"references", "table of contents"}:
@@ -216,4 +219,16 @@ def apply_heading_style(
     ppr = _ensure_ppr(paragraph)
     _set_style(ppr, style_name)
     _clear_conflicting_formatting(paragraph, ppr, preserve_numbering=preserve_numbering)
+
+
+def demote_heading_style(paragraph: ET.Element) -> None:
+    """Remove TOC semantics but keep a visible subheading with its next paragraph."""
+    ppr = _ensure_ppr(paragraph)
+    _set_style(ppr, "Normal")
+    _remove_children_by_local_name(ppr, {"outlineLvl"})
+    keep_next = ppr.find(qn("keepNext"))
+    if keep_next is None:
+        keep_next = ET.Element(qn("keepNext"))
+        ppr.insert(1, keep_next)
+    keep_next.set(qn("val"), "1")
 

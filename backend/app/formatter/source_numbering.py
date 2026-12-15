@@ -1,6 +1,7 @@
 """Preserve the source's Word list definitions alongside the SLC template."""
 
 from copy import deepcopy
+import re
 import xml.etree.ElementTree as ET
 
 from .heading_styles import qn
@@ -62,3 +63,92 @@ def transplant_source_numbering(source, template_path, body, styles):
         num_id = numbering.find(qn("numId"))
         num_id.set(qn("val"), ids[num_id.get(qn("val"))])
     template.write(template_path, encoding="UTF-8", xml_declaration=True)
+
+
+def convert_manual_numbered_lists(body, numbering_path):
+    """Convert unambiguous consecutive `1.`, `2.` body lists to Word numbering.
+
+    Each run receives its own numId, so numbering restarts at one. Headings,
+    tables and existing Word lists remain untouched.
+    """
+    groups = []
+    run = []
+    marker = re.compile(r"^\s*(\d{1,2})[.)]\s+(.+)$")
+
+    def flush():
+        if len(run) >= 2:
+            groups.append(list(run))
+        run.clear()
+
+    for paragraph in list(body):
+        if paragraph.tag != qn("p"):
+            flush()
+            continue
+        props = paragraph.find(qn("pPr"))
+        style = props.find(qn("pStyle")) if props is not None else None
+        if (props is not None and props.find(qn("numPr")) is not None
+                or style is not None and (style.get(qn("val"), "").startswith("Heading")
+                                          or style.get(qn("val"), "").startswith("TOC"))):
+            flush()
+            continue
+        nodes = list(paragraph.iter(qn("t")))
+        first = next((node for node in nodes if (node.text or "").strip()), None)
+        match = marker.match(first.text or "") if first is not None else None
+        if not match:
+            flush()
+            continue
+        number = int(match.group(1))
+        if number == 1:
+            flush()
+        elif number != len(run) + 1:
+            flush()
+            continue
+        run.append((paragraph, first, match))
+    flush()
+    if not groups:
+        return 0
+
+    tree = ET.parse(numbering_path)
+    root = tree.getroot()
+    abstract_ids = [int(node.get(qn("abstractNumId"))) for node in root.findall(qn("abstractNum"))
+                    if (node.get(qn("abstractNumId")) or "").isdecimal()]
+    number_ids = [int(node.get(qn("numId"))) for node in root.findall(qn("num"))
+                  if (node.get(qn("numId")) or "").isdecimal()]
+    abstract_id = max(abstract_ids, default=0) + 1
+    next_number_id = max(number_ids, default=0) + 1
+
+    abstract = ET.Element(qn("abstractNum"), {qn("abstractNumId"): str(abstract_id)})
+    ET.SubElement(abstract, qn("multiLevelType"), {qn("val"): "singleLevel"})
+    level = ET.SubElement(abstract, qn("lvl"), {qn("ilvl"): "0"})
+    ET.SubElement(level, qn("start"), {qn("val"): "1"})
+    ET.SubElement(level, qn("numFmt"), {qn("val"): "decimal"})
+    ET.SubElement(level, qn("lvlText"), {qn("val"): "%1."})
+    ET.SubElement(level, qn("lvlJc"), {qn("val"): "left"})
+    indent = ET.SubElement(ET.SubElement(level, qn("pPr")), qn("ind"))
+    indent.set(qn("left"), "720")
+    indent.set(qn("hanging"), "360")
+    first_num = next((index for index, child in enumerate(root) if child.tag == qn("num")), len(root))
+    root.insert(first_num, abstract)
+
+    converted = 0
+    for group in groups:
+        number_id = next_number_id
+        next_number_id += 1
+        number = ET.SubElement(root, qn("num"), {qn("numId"): str(number_id)})
+        ET.SubElement(number, qn("abstractNumId"), {qn("val"): str(abstract_id)})
+        for paragraph, first, match in group:
+            first.text = match.group(2)
+            props = paragraph.find(qn("pPr"))
+            if props is None:
+                props = ET.Element(qn("pPr"))
+                paragraph.insert(0, props)
+            num_props = ET.Element(qn("numPr"))
+            ET.SubElement(num_props, qn("ilvl"), {qn("val"): "0"})
+            ET.SubElement(num_props, qn("numId"), {qn("val"): str(number_id)})
+            position = max((i + 1 for i, child in enumerate(props)
+                            if child.tag in {qn("pStyle"), qn("keepNext"), qn("keepLines"),
+                                             qn("pageBreakBefore"), qn("widowControl")}), default=0)
+            props.insert(position, num_props)
+            converted += 1
+    tree.write(numbering_path, encoding="UTF-8", xml_declaration=True)
+    return converted

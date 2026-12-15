@@ -314,14 +314,19 @@ def rendered_layout(pdf, entries, add):
         # infer printed numbers from physical page offsets.
         mapping = {}
         title_counts = Counter(title for title,_,_ in entries)
+        title_occurrences = Counter()
         for title, cached, _ in entries:
-            if title_counts[title] != 1:
-                add('toc','unverified','duplicate_title', f'Cannot uniquely verify repeated heading: {title[:150]}')
-                continue
-            targets = {p for _,t,p in outline if norm(t)==title and 1<=p<=len(pages) and title in pages[p-1][0]}
-            if len(targets)!=1:
-                targets = {i+1 for i,(body,_) in enumerate(pages) if i>0 and title in body
-                           and 'Table of Contents' not in body and not re.search(r'\.{4,}\s*\d+',body)}
+            occurrence = title_occurrences[title]
+            title_occurrences[title] += 1
+            key = title if title_counts[title] == 1 else (title, occurrence)
+            outline_targets = [p for _,t,p in outline if norm(t)==title and 1<=p<=len(pages) and title in pages[p-1][0]]
+            if title_counts[title] > 1 and len(outline_targets) == title_counts[title]:
+                targets = {outline_targets[occurrence]}
+            else:
+                targets = set(outline_targets)
+                if len(targets)!=1 and title_counts[title] == 1:
+                    targets = {i+1 for i,(body,_) in enumerate(pages) if i>0 and title in body
+                               and 'Table of Contents' not in body and not re.search(r'\.{4,}\s*\d+',body)}
             if len(targets)!=1:
                 add('toc','unverified','heading_location', f'Could not locate a unique rendered destination for {title[:150]}.')
                 continue
@@ -329,7 +334,7 @@ def rendered_layout(pdf, entries, add):
             if printed is None:
                 add('toc','unverified','footer_number',f'Printed page number could not be read for {title[:150]} (physical page {page}).',page=page)
                 continue
-            mapping[title] = printed
+            mapping[key] = printed
             if cached != printed:
                 add('toc','review','page_mismatch', f'{title[:150]}: cached TOC page {cached}, rendered footer page {printed}.', page=page)
             # Ensure the actual PDF's TOC also shows this number. It may have
@@ -344,9 +349,15 @@ def patch_toc(payload, mapping):
     with zipfile.ZipFile(BytesIO(payload)) as src:
         root = parse(src.read('word/document.xml'))
         changed = 0
-        for title, number, node in cached_toc(root):
-            if title in mapping and mapping[title] != number:
-                node.text = str(mapping[title]); changed += 1
+        entries = cached_toc(root)
+        title_counts = Counter(title for title,_,_ in entries)
+        title_occurrences = Counter()
+        for title, number, node in entries:
+            occurrence = title_occurrences[title]
+            title_occurrences[title] += 1
+            key = title if title_counts[title] == 1 else (title, occurrence)
+            if key in mapping and mapping[key] != number:
+                node.text = str(mapping[key]); changed += 1
         if not changed:
             return payload, 0
         return replace_document_xml(payload,root), changed
@@ -573,7 +584,46 @@ def run_quality(payload, source=None, *, mode='structural', course='', vision=Fa
             if baseline is not None:
                 source_count=len(baseline)
                 left=Counter((t,table) for t,_,table in baseline); right=Counter((t,table) for t,_,table in current)
-                lost=left-right; added=right-left; missing_count=sum(lost.values()); added_count=sum(added.values())
+                lost=left-right; added=right-left
+                # A literal "1. Item" becomes "Item" in document XML when
+                # converted to a genuine Word list. Count it as preserved only
+                # when the output paragraph really has Word numbering.
+                numbered_text = Counter(text(p) for p in teaching_paragraphs(root)
+                                        if (props := p.find(W+'pPr')) is not None
+                                        and props.find(W+'numPr') is not None)
+                for (original_text, in_table), count in list(lost.items()):
+                    if in_table:
+                        continue
+                    manual = re.match(r'^\s*\d{1,2}[.)]\s+(.+)$', original_text)
+                    if not manual:
+                        continue
+                    replacement = manual.group(1)
+                    matched = min(count, added[(replacement, False)], numbered_text[replacement])
+                    if matched:
+                        lost[(original_text, False)] -= matched
+                        added[(replacement, False)] -= matched
+                        numbered_text[replacement] -= matched
+                # The formatter removes only immediately repeated, identical
+                # heading paragraphs. Recognise that precise redundancy so
+                # content QA does not mistake it for lost teaching material.
+                repeated_source = Counter()
+                previous_heading = None
+                for source_paragraph in original[1]:
+                    if source_paragraph.tag != W+'p':
+                        previous_heading = None
+                        continue
+                    source_text = text(source_paragraph)
+                    if not source_text:
+                        continue
+                    source_style = style(source_paragraph)
+                    current_heading = (source_style, source_text) if source_style.startswith('Heading') else None
+                    if current_heading and current_heading == previous_heading:
+                        repeated_source[source_text] += 1
+                    previous_heading = current_heading
+                for heading, count in repeated_source.items():
+                    lost[(heading, False)] -= min(count, lost[(heading, False)], right[(heading, False)])
+                lost += Counter(); added += Counter()
+                missing_count=sum(lost.values()); added_count=sum(added.values())
                 if details_page.status == 'identified':
                     removed_text = original[5]
                     remaining = sum((added & removed_text).values())
@@ -640,7 +690,14 @@ def run_quality(payload, source=None, *, mode='structural', course='', vision=Fa
                                 add('toc','review','repair_not_stable','TOC correction changed pagination or could not be independently confirmed; previous version retained.')
                         except Exception as exc:
                             add('toc','unverified','repair_render_failed',f'Could not verify proposed TOC repair: {str(exc)[:200]}')
-                verified_toc=sum(mapping.get(t)==n for t,n,_ in entries)
+                title_counts = Counter(title for title,_,_ in entries)
+                title_occurrences = Counter()
+                verified_toc = 0
+                for title, number, _ in entries:
+                    occurrence = title_occurrences[title]
+                    title_occurrences[title] += 1
+                    key = title if title_counts[title] == 1 else (title, occurrence)
+                    verified_toc += mapping.get(key) == number
                 for args,kw in temp:
                     add(*args,**kw)
             except Exception as exc:

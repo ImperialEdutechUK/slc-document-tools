@@ -377,6 +377,16 @@ def plan_headings(body, toc, styles):
             levels[paragraph] = f"Heading{choices.pop()}"
             matched += 1
 
+    # When a readable source TOC exists, it is the authority for which body
+    # paragraphs are headings. Do not promote additional paragraphs merely
+    # because their text looks like a heading; that makes the generated TOC
+    # grow beyond the author's original structure.
+    if toc.entries:
+        for paragraph, (text, _number, _explicit) in candidates.items():
+            if text.casefold().rstrip(":").strip() == "suggested resources for further reference":
+                levels[paragraph] = "Heading1"
+        return HeadingPlan(levels, findings, matched)
+
     for paragraph, (text, number, explicit) in candidates.items():
         if paragraph in blocked or paragraph in levels:
             continue

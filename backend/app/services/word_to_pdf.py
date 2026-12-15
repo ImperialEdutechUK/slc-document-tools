@@ -3,9 +3,13 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 import shutil
+import sys
 import subprocess
 import tempfile
 import zipfile
+import os
+
+import fitz
 
 from ..formatter.pdf_editing import remove_blank_second_page
 from .zip_utils import safe_zip_member
@@ -107,21 +111,52 @@ def _require_exact_garamond() -> str:
     return resolved
 
 
-def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: bool = False) -> tuple[str, bytes, str, dict]:
+def _rendered_pdf_fonts(pdf_payload: bytes) -> list[str]:
+    """List font families actually used for visible PDF text."""
+    rendered_fonts: set[str] = set()
+    with fitz.open(stream=pdf_payload, filetype="pdf") as document:
+        for page in document:
+            for block in page.get_text("dict")["blocks"]:
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        if any(character.isalpha() for character in span.get("text", "")):
+                            rendered_fonts.add(span.get("font", ""))
+    return sorted(rendered_fonts)
+
+
+def _verify_rendered_garamond(pdf_payload: bytes) -> list[str]:
+    """Check the PDF itself: an installed font can still be substituted by LO."""
+    rendered_fonts = _rendered_pdf_fonts(pdf_payload)
+    substitutes = [font for font in rendered_fonts if "garamond" not in font.casefold()]
+    if substitutes:
+        raise WordToPdfError(
+            "PDF export substituted Garamond with " + ", ".join(substitutes) +
+            ". The PDF was not returned because its typography is incorrect."
+        )
+    return rendered_fonts
+
+
+def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: bool = False, require_garamond: bool = True) -> tuple[str, bytes, str, dict]:
     documents = expand_word_inputs(file_items)
     libreoffice = shutil.which("libreoffice") or shutil.which("soffice")
+    if not libreoffice and sys.platform == "darwin":
+        for directory in (Path.home() / "Applications", Path("/Applications")):
+            libreoffice = shutil.which(str(directory / "LibreOffice.app/Contents/MacOS/soffice"))
+            if libreoffice:
+                break
     if not libreoffice:
         raise WordToPdfError(
             "LibreOffice is not installed on the processing server. The Railway Docker image must include LibreOffice."
         )
 
-    # The SLC formatter is Garamond-only. Do not allow LibreOffice to silently
-    # substitute EB Garamond or any other serif font during PDF export.
-    garamond_family = _require_exact_garamond()
+    # SLC/GEL formatted output is Garamond-only. The general Word-to-PDF tool
+    # instead preserves whichever fonts the uploaded source document uses.
+    garamond_family = _require_exact_garamond() if require_garamond else None
 
     converted: list[tuple[str, bytes]] = []
     used_names: set[str] = set()
     second_blank_pages_removed = 0
+    all_rendered_fonts: set[str] = set()
 
     with tempfile.TemporaryDirectory() as tmp:
         input_dir = Path(tmp) / "input"
@@ -145,6 +180,12 @@ def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: b
             input_path.write_bytes(payload)
 
             try:
+                environment = os.environ.copy()
+                if sys.platform == "darwin":
+                    # The headless 'svp' plugin ignores macOS user fonts and
+                    # silently substitutes Linux Libertine. The native VCL
+                    # backend works headlessly and embeds actual Garamond.
+                    environment["SAL_USE_VCLPLUGIN"] = "osx"
                 completed = subprocess.run(
                     [
                         libreoffice,
@@ -160,6 +201,7 @@ def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: b
                     stderr=subprocess.PIPE,
                     text=True,
                     timeout=180,
+                    env=environment,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise WordToPdfError(
@@ -184,6 +226,8 @@ def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: b
                 raise WordToPdfError(f"LibreOffice did not produce a PDF for {name}.")
 
             pdf_payload = generated.read_bytes()
+            rendered_fonts = _verify_rendered_garamond(pdf_payload) if require_garamond else _rendered_pdf_fonts(pdf_payload)
+            all_rendered_fonts.update(rendered_fonts)
             removed_blank_second = False
             if not preserve_pages:
                 pdf_payload, removed_blank_second = remove_blank_second_page(pdf_payload)
@@ -197,9 +241,10 @@ def convert_word_files(file_items: list[tuple[str, bytes]], *, preserve_pages: b
     details = {
         "input_documents": len(documents),
         "converted_documents": len(converted),
-        "pdf_font": "Garamond",
-        "garamond_exact": True,
+        "pdf_font": "Garamond" if require_garamond else "source document fonts",
+        "garamond_exact": require_garamond,
         "garamond_family": garamond_family,
+        "rendered_fonts": sorted(all_rendered_fonts),
         "second_blank_pages_removed": second_blank_pages_removed,
     }
     if len(converted) == 1:
