@@ -226,6 +226,78 @@ def _add_side_rule(paragraph):
         left.set(qn(f"w:{key}"), value)
 
 
+def _cover_textbox_paragraph(document):
+    """Find an editable cover text box before the first section break."""
+    for paragraph in document.paragraphs[1:]:
+        if paragraph._p.xpath(".//w:sectPr"):
+            break
+        if paragraph._p.xpath(".//w:txbxContent"):
+            return paragraph
+    return None
+
+
+def _body_text_except_paragraph(document, excluded):
+    return [node.text for child in document.element.body if child is not excluded
+            for node in child.iter(qn("w:t"))]
+
+
+def _set_cover_textbox_line(paragraph_element, value, size):
+    """Retain textbox geometry, but replace its line and normalize its font."""
+    runs = paragraph_element.findall(qn("w:r"))
+    if not runs:
+        runs = [OxmlElement("w:r")]
+        paragraph_element.append(runs[0])
+    texts = list(paragraph_element.iter(qn("w:t")))
+    if not texts:
+        text = OxmlElement("w:t")
+        runs[0].append(text)
+        texts = [text]
+    _set_text(texts[0], value)
+    for text in texts[1:]:
+        _set_text(text, "")
+    for run in runs:
+        rpr = run.find(qn("w:rPr"))
+        if rpr is None:
+            rpr = OxmlElement("w:rPr")
+            run.insert(0, rpr)
+        fonts = rpr.find(qn("w:rFonts"))
+        if fonts is None:
+            fonts = OxmlElement("w:rFonts")
+            rpr.insert(0, fonts)
+        for key in ("ascii", "hAnsi", "eastAsia", "cs"):
+            fonts.set(qn(f"w:{key}"), "Garamond")
+        color = rpr.find(qn("w:color"))
+        if color is None:
+            color = OxmlElement("w:color")
+            rpr.append(color)
+        color.set(qn("w:val"), "FFFFFF")
+        color.attrib.pop(qn("w:themeColor"), None)
+        point_size = rpr.find(qn("w:sz"))
+        if point_size is None:
+            point_size = OxmlElement("w:sz")
+            rpr.append(point_size)
+        point_size.set(qn("w:val"), str(size * 2))
+        if rpr.find(qn("w:b")) is None:
+            rpr.append(OxmlElement("w:b"))
+
+
+def _replace_cover_textbox(paragraph, course_name, unit_number, unit_title):
+    boxes = paragraph._p.xpath(".//w:txbxContent")
+    if not boxes or not any(node.text for box in boxes for node in box.iter(qn("w:t"))):
+        raise GelFormatterError("No editable cover title was found before the lesson pages.")
+    for box in boxes:
+        lines = box.findall(qn("w:p"))
+        while len(lines) < 2:
+            line = OxmlElement("w:p")
+            box.append(line)
+            lines.append(line)
+        _set_cover_textbox_line(lines[0], course_name, 20)
+        _set_cover_textbox_line(lines[1], f"Unit {unit_number}: {unit_title}", 14)
+        for line in lines[2:]:
+            for node in line.iter(qn("w:t")):
+                _set_text(node, "")
+
+
 def _restyle_cover(document, course_name=None, unit_number=None, unit_title=None):
     """Replace the baked-in teal panel and position cover text on page one."""
     if not document.paragraphs:
@@ -269,6 +341,10 @@ def _restyle_cover(document, course_name=None, unit_number=None, unit_title=None
         if paragraph.text.strip():
             title = paragraph
             break
+        if paragraph._p.xpath(".//w:txbxContent"):
+            if course_name:
+                _replace_cover_textbox(paragraph, course_name, unit_number, unit_title)
+            return True
         if paragraph._p.xpath(".//w:sectPr") or paragraph._p.xpath(".//w:drawing"):
             if course_name:
                 raise GelFormatterError("No editable cover title was found before the lesson pages.")
@@ -328,6 +404,9 @@ def format_gel_document(payload: bytes, course_name: str = "", unit_number: str 
         raise GelFormatterError("Enter a unit number.")
     original_body_text = [node.text for node in document.element.body.iter(qn("w:t"))]
     original_paragraphs = [paragraph.text for paragraph in document.paragraphs]
+    cover_box = _cover_textbox_paragraph(document) if cover_text_requested else None
+    original_noncover_text = (_body_text_except_paragraph(document, cover_box._p)
+                              if cover_box is not None else None)
 
     # These values are taken from the supplied formatted reference.
     for section in document.sections:
@@ -396,9 +475,15 @@ def format_gel_document(payload: bytes, course_name: str = "", unit_number: str 
     result = output.getvalue()
     saved = Document(BytesIO(result))
     if cover_text_requested:
-        original_title = next((i for i, value in enumerate(original_paragraphs[1:], 1) if value.strip()), None)
-        if original_title is None or [p.text for p in saved.paragraphs[original_title + 2:]] != original_paragraphs[original_title + 1:]:
-            raise GelFormatterError("Formatting was stopped because lesson text changed.")
+        if cover_box is not None:
+            saved_cover_box = _cover_textbox_paragraph(saved)
+            if (saved_cover_box is None or [p.text for p in saved.paragraphs] != original_paragraphs
+                    or _body_text_except_paragraph(saved, saved_cover_box._p) != original_noncover_text):
+                raise GelFormatterError("Formatting was stopped because lesson text changed.")
+        else:
+            original_title = next((i for i, value in enumerate(original_paragraphs[1:], 1) if value.strip()), None)
+            if original_title is None or [p.text for p in saved.paragraphs[original_title + 2:]] != original_paragraphs[original_title + 1:]:
+                raise GelFormatterError("Formatting was stopped because lesson text changed.")
     elif [node.text for node in saved.element.body.iter(qn("w:t"))] != original_body_text:
         raise GelFormatterError("Formatting was stopped because document body text changed.")
     return result, {"footer_replacements": replacements, "balanced_footers": balanced_footers, "style_reference": "Global Edulink", "content_preserved": True, "cover_restyled": cover_restyled, "cover_text_updated": cover_text_requested}

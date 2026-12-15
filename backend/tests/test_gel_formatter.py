@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.services.gel_formatter import GelFormatterError, format_gel_document
+from app.formatter.engine import process
 from app.database import Base, get_db
 from app.main import app, storage
 
@@ -99,6 +100,28 @@ def test_gel_formatter_places_course_and_unit_on_separate_cover_lines():
     ]
     assert details["cover_text_updated"] is True
     assert result.paragraphs[1].runs[0].font.color.rgb == (255, 255, 255)
+
+
+def test_gel_formatter_edits_slc_cover_textboxes_without_touching_lesson_text():
+    source = Document()
+    source.add_heading("Lesson heading", level=1)
+    source.add_paragraph("Keep the lesson wording exactly.")
+    slc = process(_bytes(source), None, "jpg", "Award", "Old course", "Chapter 3", [])[0]
+    original = Document(BytesIO(slc))
+    assert original.paragraphs[1]._p.xpath(".//w:txbxContent")
+
+    payload, details = format_gel_document(slc, "New course", "03", "Unit title")
+    result = Document(BytesIO(payload))
+
+    assert [paragraph.text for paragraph in result.paragraphs] == [
+        paragraph.text for paragraph in original.paragraphs
+    ]
+    for box in result.paragraphs[1]._p.xpath(".//w:txbxContent"):
+        lines = ["".join(node.text or "" for node in paragraph.iter(qn("w:t")))
+                 for paragraph in box.findall(qn("w:p"))]
+        assert lines[:2] == ["New course", "Unit 03: Unit title"]
+        assert all(not line for line in lines[2:])
+    assert details["cover_text_updated"] is True
 
 
 def test_gel_formatter_requires_complete_cover_text():
