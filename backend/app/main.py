@@ -262,6 +262,8 @@ async def format_document(
     awarding_body: Annotated[str, Form()] = "",
     course_name: Annotated[str, Form()] = "",
     chapter: Annotated[str, Form()] = "",
+    unit_number: Annotated[str, Form()] = "",
+    unit_name: Annotated[str, Form()] = "",
     auto_download_links: Annotated[bool, Form()] = True,
     cover_image: Annotated[UploadFile | None, File()] = None,
     images: Annotated[list[UploadFile] | None, File()] = None,
@@ -295,6 +297,8 @@ async def format_document(
             course_name,
             chapter,
             all_image_items,
+            unit_number=unit_number,
+            unit_name=unit_name,
             linked_image_urls={
                 entry.number: entry.url
                 for entry in linked_result.entries
@@ -370,6 +374,8 @@ async def format_document_batch(
     awarding_body: Annotated[str, Form()] = "",
     course_name: Annotated[str, Form()] = "",
     chapter: Annotated[str, Form()] = "",
+    unit_number: Annotated[str, Form()] = "",
+    unit_name: Annotated[str, Form()] = "",
     auto_download_links: Annotated[bool, Form()] = True,
     cover_image: Annotated[UploadFile | None, File()] = None,
     qa_mode: Annotated[Literal["structural", "full", "agent"], Form()] = "structural",
@@ -395,7 +401,9 @@ async def format_document_batch(
             zip_filename=document.filename or "Course.zip",
             awarding_body=awarding_body,
             course_name=course_name,
-            unit_name=chapter,
+            chapter=chapter,
+            unit_number=unit_number,
+            unit_name=unit_name,
             auto_download_links=auto_download_links,
             cover_bytes=cover_bytes,
             cover_ext=cover_ext,

@@ -133,6 +133,12 @@ def _slc_cover(nodes, toc_nodes):
     fields = {key: text for key, text in zip(
         ("awarding_body", "qualification", "chapter_title"), values
     ) if text}
+    unit = re.fullmatch(r"Unit (?:([^:]+): (.+)|(\d+))", fields.get("chapter_title", ""), re.I)
+    if unit:
+        fields["unit_number"] = (unit[1] or unit[3]).strip()
+        if unit[2]:
+            fields["unit_name"] = unit[2]
+        del fields["chapter_title"]
     return DetailsPage("identified", "slc_cover", fields, _bookended_prefix(nodes, 3, toc_nodes))
 
 

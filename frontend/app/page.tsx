@@ -509,6 +509,7 @@ function FormatterPanel() {
 
   const [awardingBody, setAwardingBody] = useState("");
   const [courseName, setCourseName] = useState("");
+  const [unitNumber, setUnitNumber] = useState("");
   const [unitName, setUnitName] = useState("");
   const [autoLinks, setAutoLinks] = useState(true);
   const [qaWorking, setQaWorking] = useState(false);
@@ -534,7 +535,8 @@ function FormatterPanel() {
       form.append("awarding_body", awardingBody);
       form.append("course_name", courseName);
 
-      form.append("chapter", unitName.trim());
+      form.append("unit_number", unitNumber.trim());
+      form.append("unit_name", unitName.trim());
 
       form.append("auto_download_links", String(autoLinks));
       form.append("qa_mode", "agent");
@@ -608,13 +610,25 @@ function FormatterPanel() {
           </label>
 
           <label className="input-label">
+            Unit number
+            <input
+              value={unitNumber}
+              onChange={(event) => setUnitNumber(event.target.value)}
+              placeholder="01"
+            />
+          </label>
+
+          <label className="input-label">
             Unit name
             <input
               value={unitName}
               onChange={(event) => setUnitName(event.target.value)}
             />
-            {batchMode && <small>Used on every formatted cover in this ZIP.</small>}
           </label>
+          <small>
+            Leave the unit fields blank to use details found in the document.
+            {batchMode && " Entered values apply to every formatted cover in the ZIP."}
+          </small>
         </section>
 
         <section className="card">

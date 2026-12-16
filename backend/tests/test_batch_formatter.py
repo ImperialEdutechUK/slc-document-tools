@@ -92,7 +92,7 @@ class BatchFormatterTests(unittest.TestCase):
 
         self.assertEqual(2, process_mock.call_count)
         for call in process_mock.call_args_list:
-            self.assertEqual("User-entered unit", call.args[5])
+            self.assertEqual("  User-entered unit  ", call.kwargs["unit_name"])
             self.assertFalse(call.kwargs["use_source_chapter"])
 
     @patch("app.services.batch_formatter.process")

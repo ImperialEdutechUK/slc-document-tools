@@ -111,13 +111,14 @@ def format_zip_batch(
     awarding_body: str = "",
     course_name: str = "",
     unit_name: str = "",
+    unit_number: str = "",
+    chapter: str = "",
     auto_download_links: bool = True,
     cover_bytes: bytes | None = None,
     cover_ext: str = "jpg",
 ) -> BatchResult:
     """Format every eligible DOCX in a ZIP and return one structured ZIP."""
     documents = extract_batch_documents(zip_bytes)
-    unit_name = unit_name.strip()
     aggregate = _Aggregate(detected=len(documents))
 
     formatted_items: list[tuple[str, bytes]] = []
@@ -146,9 +147,11 @@ def format_zip_batch(
                 cover_ext,
                 awarding_body,
                 course_name,
-                unit_name,
+                chapter,
                 linked_result.items,
                 use_source_chapter=False,
+                unit_number=unit_number,
+                unit_name=unit_name,
                 linked_image_urls={
                     entry.number: entry.url
                     for entry in linked_result.entries

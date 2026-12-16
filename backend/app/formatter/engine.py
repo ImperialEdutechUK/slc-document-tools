@@ -317,8 +317,8 @@ def force_garamond_word_parts(word_dir):
     return changed
 
 
-def update_cover_text(cover_para, awarding_body, course_name, chapter):
-    fields = [awarding_body, course_name, chapter]
+def update_cover_text(cover_para, awarding_body, course_name, cover_title):
+    fields = [awarding_body, course_name, cover_title]
     seen = 0
 
     for txbx in cover_para.iter(wt("txbxContent")):
@@ -331,7 +331,7 @@ def update_cover_text(cover_para, awarding_body, course_name, chapter):
                 tel.text = fields[i] if j == 0 else ""
                 tel.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             if i == 2:
-                # The chapter number/title is 18 pt on both Word cover layers.
+                # The unit line is 18 pt on both Word cover layers.
                 for run in para.iter(wt("r")):
                     r_pr = run.find(wt("rPr"))
                     if r_pr is None:
@@ -835,6 +835,8 @@ def process(
     linked_image_urls=None,
     linked_image_anchor_texts=None,
     use_source_chapter=True,
+    unit_number="",
+    unit_name="",
 ):
     template_bytes = get_template_bytes()
     image_catalog = prepare_image_catalog(numbered_image_items or [])
@@ -933,19 +935,29 @@ def process(
 
         source_toc = extract_source_toc(out_body)
         details_page = detect_details_page(out_body, source_toc)
+        fields = {}
         if details_page.status == "identified":
             details_page.remove_from(out_body)
             clear_leading_page_break(out_body, source_toc.nodes)
             fields = details_page.fields
             awarding_body = awarding_body or fields.get("awarding_body", "")
             course_name = course_name or fields.get("qualification", "")
-            if use_source_chapter:
-                chapter = chapter or fields.get("chapter_title") or (
-                    f"Chapter {fields['chapter_number']}" if "chapter_number" in fields else ""
-                )
             log.append(f"Removed source {details_page.kind.replace('_', ' ')} and its layout separators")
         if details_page.reason:
             log.append(f"Details page review: {details_page.reason}")
+
+        unit_number = re.sub(r"^Unit\s+", "", unit_number.strip(), flags=re.IGNORECASE).rstrip(": ")
+        unit_name = unit_name.strip()
+        cover_title = chapter.strip()
+        if unit_number or unit_name or not cover_title:
+            number = unit_number or fields.get("unit_number", "")
+            name = unit_name or fields.get("unit_name", "")
+            unit_label = f"Unit {number}" if number else ""
+            cover_title = ": ".join(filter(None, (unit_label, name)))
+        if not cover_title and use_source_chapter:
+            cover_title = fields.get("chapter_title") or (
+                f"Chapter {fields['chapter_number']}" if "chapter_number" in fields else ""
+            )
 
         heading_plan = plan_headings(out_body, source_toc, source_styles)
         transplant_source_numbering(source_numbering, source_numbering_path, out_body, source_styles)
@@ -1109,7 +1121,7 @@ def process(
             el_copy = copy.deepcopy(tmpl_paras[i])
 
             if i == 1:
-                update_cover_text(el_copy, awarding_body, course_name, chapter)
+                update_cover_text(el_copy, awarding_body, course_name, cover_title)
                 band_top_fraction = None
                 if cover_image_bytes_for_detection:
                     band_top_fraction = detect_teal_band_top_fraction(

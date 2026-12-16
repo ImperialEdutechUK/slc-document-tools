@@ -42,8 +42,8 @@ def serialise(doc):
     return docx.getvalue()
 
 
-def format_doc(source, *, award="", course="", chapter=""):
-    return process(source, None, "jpg", award, course, chapter, [])[0]
+def format_doc(source, *, award="", course="", chapter="", **unit_details):
+    return process(source, None, "jpg", award, course, chapter, [], **unit_details)[0]
 
 
 def body_rows(document):
@@ -62,12 +62,12 @@ def add_chapter(doc):
     doc.add_paragraph(CONTENT[2][0])
 
 
-def add_labelled_details(doc, chapter=1):
+def add_labelled_details(doc, chapter=1, unit_number=4):
     for item in (
         "Awarding body: Example Awards",
         "Qualification name: Certificate in Laboratory Practice",
         "Qualification reference number: 603/4567/8",
-        "Unit number: 4",
+        f"Unit number: {unit_number}",
         "Unit name: Laboratory Procedures",
         "Unit reference number: D/123/4567",
         f"Chapter number: {chapter}",
@@ -103,7 +103,7 @@ def test_labelled_details_section_and_redundant_breaks_are_removed():
     output = format_doc(source)
     assert body_rows(output) == CONTENT
     assert cover_text(output) == [
-        "Example Awards", "Certificate in Laboratory Practice", "Instruments and Materials",
+        "Example Awards", "Certificate in Laboratory Practice", "Unit 4: Laboratory Procedures",
     ]
     assert cached_entries(output) == [(CONTENT[0][0], 2), (CONTENT[1][0], 2)]
     formatted = Document(BytesIO(output))
@@ -146,7 +146,7 @@ def test_implicit_details_page_with_centre_aligned_source_metadata(blank_count):
     source = serialise(doc)
     output = format_doc(source, course="Manual course title")
     assert body_rows(output) == CONTENT
-    assert cover_text(output) == ["NCFE CACHE", "Manual course title", "Be Able to Support Professional Development"]
+    assert cover_text(output) == ["NCFE CACHE", "Manual course title", "Unit 1: Leading Effective Practice"]
     report = run_quality(output, source).report
     assert report["details_page"]["status"] == "removed"
     assert report["details_page"]["fields"]["unit_name"] == "Leading Effective Practice"
@@ -164,6 +164,7 @@ def test_split_qualification_unit_chapter_details_page_is_removed_entirely():
 
     output = format_doc(source)
     formatted = Document(BytesIO(output))
+    assert cover_text(output)[-1] == "Unit 04: Understand the impact of children and young people’s mental health concerns"
     assert not any(paragraph.text in lines for paragraph in formatted.paragraphs)
     assert body_rows(output) == CONTENT
 
@@ -308,6 +309,18 @@ def test_existing_slc_cover_is_replaced_once():
     assert qa["unmatched_source_paragraphs"] == 0
 
 
+def test_manual_unit_details_appear_on_both_cover_layers_and_survive_reformatting():
+    output = format_doc(standard_source(), unit_number="Unit 07:", unit_name="  Manual unit name  ")
+    expected = "Unit 07: Manual unit name"
+    assert cover_text(output)[-1] == expected
+    with ZipFile(BytesIO(output)) as package:
+        root = parse(package.read("word/document.xml"))
+    textboxes = list(root.iter(qn("w:txbxContent")))
+    assert len(textboxes) == 2
+    assert all(expected in "".join(box.itertext()) for box in textboxes)
+    assert cover_text(format_doc(output))[-1] == expected
+
+
 def test_existing_slc_cover_and_leftover_metadata_are_both_removed():
     previous = Document(BytesIO(format_doc(standard_source(), chapter="Old SLC title")))
     first_heading = next(p for p in previous.paragraphs if p.text == CONTENT[0][0])
@@ -422,7 +435,7 @@ def test_batch_reports_front_matter_per_chapter_and_preserves_skipped_documents(
     with ZipFile(source, "w") as archive:
         for number in (1, 2):
             doc = Document()
-            add_labelled_details(doc, chapter=number)
+            add_labelled_details(doc, chapter=number, unit_number=number + 3)
             doc.add_page_break()
             add_chapter(doc)
             archive.writestr(f"Chapter {number}.docx", serialise(doc))
@@ -436,7 +449,7 @@ def test_batch_reports_front_matter_per_chapter_and_preserves_skipped_documents(
     for number, entry in enumerate(chapter_members(output), 1):
         document = chapter_bytes(output, entry)
         assert body_rows(document) == CONTENT
-        assert cover_text(document)[-1] == unit_name
+        assert cover_text(document)[-1] == f"Unit {number + 3}: {unit_name or 'Laboratory Procedures'}"
         summary = qa["chapters"][Path(entry).name]
         assert summary["details_page"]["status"] == "removed"
         assert summary["details_page"]["fields"]["chapter_number"] == str(number)
@@ -457,7 +470,7 @@ def test_pdf_has_only_cover_toc_and_teaching_page_with_correct_page_numbers():
     with fitz.open(stream=result.pdf, filetype="pdf") as pdf:
         assert len(pdf) == 3
         cover, toc, teaching = [" ".join(page.get_text().split()) for page in pdf]
-        assert "Instruments and Materials" in cover
+        assert "Unit 4: Laboratory Procedures" in cover
         assert "Table of Contents" in toc
         assert "Keep the original academic wording" in teaching
         assert "1 | Page" in toc
